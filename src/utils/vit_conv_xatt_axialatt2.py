@@ -143,5 +143,5 @@ class ViT3DRegression(nn.Module):
         # final reshape to (B, fields, components, D, H, W)
         x_last = x_last.view(b, F, C, D, H, W)
         
-        # print(f"[ViT] Final shape: {x_last.shape}")
+        # print(f"forward: [ViT] Final shape: {enc.shape} {z.shape} {x_last.shape}")
         return enc, z, x_last

@@ -20,7 +20,7 @@ class RevIN:
         prefix: filename prefix for saved stats (.npy)
         Saves mu and var of shape (N, F) to stats_folder.
         """
-        print("Running ReVIN (Numpy array of shape must be (N, T, F, C, D, H, W))...")
+        print(f"Running ReVIN (Numpy array of shape ({data.shape}) must be (N, T, F, C, D, H, W))...")
         
         # reorder to (N, F, T, C, D, H, W)
         data_re = data.transpose(0, 2, 1, 3, 4, 5, 6)
@@ -34,11 +34,16 @@ class RevIN:
         # save
         mu_path = os.path.join(self.stats_folder, f'{prefix}_mu.npy')
         var_path = os.path.join(self.stats_folder, f'{prefix}_var.npy')
+        print(f"      Saving to {mu_path} and {var_path}")
         np.save(mu_path, mu)
         np.save(var_path, var)
 
         self.mu = mu
         self.var = var
+        print(f"      * mu(mean)      with size ({mu.shape})")
+        print(f"      *               = {mu}")
+        print(f"      * var(variance) with size ({var.shape})")
+        print(f"      *               = {var}")
         
 
     def normalize(self, batch, prefix='stats'):
@@ -53,6 +58,7 @@ class RevIN:
             self.var = np.load(var_path)
 
         # transpose to (N, F, T, C, D, H, W)
+        print(f"   --> transpoze(batch of type = {type(batch)} with shape = {batch.shape})")
         batch = batch.transpose(0, 2, 1, 3, 4, 5, 6)
 
         # reshape stats for broadcasting
@@ -91,6 +97,7 @@ class RevIN:
         var_path = os.path.join(loadpath_muvar, f'{norm_prefix}_var.npy')
         
         # load mu and var 
+        print(f'mu_path = {mu_path} and var_path = {var_path}')
         mu = np.load(mu_path) if dataset != 'CFD2D-IC' else np.load(mu_path)[:,1:] # force field was static, removed in the dataset
         var = np.load(var_path) if dataset != 'CFD2D-IC' else np.load(var_path)[:,1:]
         print(f'[{dataset}] Shape of imported norm constants (mu/var) : {mu.shape}')

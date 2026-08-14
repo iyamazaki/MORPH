@@ -39,7 +39,7 @@ class FastARDataPreparer:
 
         # 4) reorder axes seq→[N, k, F, C, D, H, W], tgt→[N, F, C, D, H, W]
         inp_np = inp_np.transpose(0,1,6,5,2,3,4)
-        tgt_np = tgt_np.transpose(0,5,4,1,2,3)
+        tgt_np = tgt_np.transpose(0,  5,4,1,2,3)
 
         # 5) single zero‐copy conversion into torch
         inp_np = inp_np.copy()      # make writable

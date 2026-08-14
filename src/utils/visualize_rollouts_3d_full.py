@@ -17,12 +17,22 @@ class Visualize3DRolloutPredictions:
         self.model.eval()
         preds = []
         current_vol = self.test_dataset[:,start_step] # time dimension
+        print(f" > rollout from start_step = {start_step}")
         with torch.no_grad():
+            step = 0
             for _ in range(num_steps):
+                print(f" > numsteps {step} / {num_steps}")
                 inp  = current_vol.unsqueeze(1).to(self.device)   # (B, t, F, C, D, H, W)
-                pred = self.model(inp).cpu()                      # (B, F, C, D, H, W)
+                _, _, pred = self.model(inp)                            # (B, F, C, D, H, W)
+                #print(f" > model(inp = {inp} of shape = {inp.shape})\n  => {pred}")
+                #i = 0
+                #for p in pred:
+                #    print(f" > pred({i}).shape = {p.shape}")
+                #    i = i+1
+                pred = pred.cpu()                                 # move it to CPU
                 preds.append(pred.unsqueeze(1))                   # (B, t, F, C, D, H, W)
-                current_vol = pred 
+                current_vol = pred                                # pred becomes next inp
+                step = step + 1
         return preds
     
     def rollout_mse(self, test_dataset_full,

@@ -67,24 +67,35 @@ class BE1DDataLoader:
         self.dataset_name = dataset_name
         
     def inflate_array(self, arr, axes):
+        print(f" > inflate_array of shape = {arr.shape} along axes = {axes}")
         for ax in sorted(axes):
             arr = np.expand_dims(arr, axis=ax)
         return arr
     
     def load_split(self, selected_idx, split):
         split_path = os.path.join(self.data_path, split)
+        print(f" > In load_split(split_path = {split_path}")
         files = [f for f in os.listdir(split_path)
                  if f.endswith('.h5') or f.endswith('.hdf5')]
 
         if not files:
             raise FileNotFoundError(f"No HDF5 files found in {split_path}")
+        for file_i in files:
+            print(f" > read {file_i}")
+        print("")
 
         fname = files[selected_idx]
         print(f'Selecting only 1 file: {fname}')
         
         fullpath = os.path.join(split_path, fname)
         with h5py.File(fullpath, 'r') as f5:
+            print(f" > data ({fullpath}) has groups:")
+            for data in f5:
+                print(f" > {data:<15}\t of shape = {f5[data].shape}")
+            print(f" > f5['x-coordinate'][0] = {f5['x-coordinate'][0]}")
+            print(f" > f5['tensor'][0][0][0] = {f5['tensor'][0][0][0]}")
             data = f5['tensor'][...] 
+            print(f" > grabbing just 'tensor' in the data with shape = {data.shape}\n")
 
         return data
 
@@ -100,7 +111,11 @@ class BE1DDataLoader:
         return train, val
 
     def split_test(self, selected_idx):
+        print(f"\nIn split_test(idx = {selected_idx}")
         print(f"[{self.dataset_name}] Importing test data...")
+        print(f" > calling load_split()")
         test = self.load_split(selected_idx, 'test')
+        print(f" > calling inflate_array with axes=[2,3,5,6]")
+        print(f" >  where MORPH's format is [0:batches, 1:time-steps, 2:fields, 3:components, 4,5,6:(depth,height,width)")
         test = self.inflate_array(test, axes=[2,3,5,6])
         return test

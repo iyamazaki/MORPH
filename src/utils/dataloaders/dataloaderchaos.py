@@ -101,8 +101,10 @@ class DataloaderChaos():
                 return train_data, val_data
             
         elif dataset_name == 'BE1D':
+            print(f" > DataloaderChaos:BE1DDataLoader(loadpath = {loadpath}, split = {split})")
             dataset = BE1DDataLoader(loadpath) 
             if split == 'test':
+                print(f" > calling split_test(selected_idx = 0)")
                 test_data = dataset.split_test(selected_idx = 0)
                 return test_data
             else:

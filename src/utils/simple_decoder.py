@@ -12,6 +12,9 @@ class SimpleDecoder(nn.Module):
         out_ch = fields * patch_vol * components
         x = self.norm(x)
         x = self.linear(x)                     # → (B,t,n,max_out_ch)
+        #print(f" > SimpleDecoder(out_ch = {out_ch} vs. max_out_ch = {self.max_out_ch})")
+        #print(f" > x = {x} of shape {x.shape}")
         if out_ch < self.max_out_ch:
             x = x[..., :out_ch]                # → (B,t,n,out_ch)
+        #print(f"   -->> x = {x} of shape {x.shape}")
         return x

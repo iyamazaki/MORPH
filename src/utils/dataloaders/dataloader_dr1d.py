@@ -66,7 +66,9 @@ class DR1DDataLoader:
         self.dataset_name = dataset_name
         
     def inflate_array(self, arr, axes):
+        print(f" > inflate_array of shape = {arr.shape} along axes = {axes}")
         for ax in sorted(axes):
+            print(f" >  np.expand(arr of shape {arr.shape} along {ax} axis")
             arr = np.expand_dims(arr, axis=ax)
         return arr
     
@@ -100,7 +102,11 @@ class DR1DDataLoader:
         return train, val
 
     def split_test(self, selected_idx):
+        print(f"\nIn split_test(idx = {selected_idx}")
         print(f"[{self.dataset_name}] Importing test data...")
+        print(f" > calling load_split()")
         test = self.load_split(selected_idx, 'test')
+        print(f" > calling inflate_array with test array of shape {test.shape} with axes=[2,3,5,6]")
+        print(f" >  where MORPH's format is [0:batches, 1:time-steps, 2:fields, 3:components, 4,5,6:(depth,height,width)")
         test = self.inflate_array(test, axes=[2,3,5,6])
         return test

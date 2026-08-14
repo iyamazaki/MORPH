@@ -106,6 +106,8 @@ parser.add_argument('--device_idx', type=int, default=0, help="CUDA device index
 parser.add_argument('--batch_size', type=int, help="Batch size for test loader")
 parser.add_argument('--test_sample', type=int, default=0, help='Sample to visualize')
 
+parser.add_argument('--normalize', type=bool, default=False)
+
 # model related
 parser.add_argument('--tf_reg', nargs=2, type=float, metavar=('dropout','emb_dropout'),
                     default=[0.1,0.1], help='Transformer regularization: dropouts')
@@ -117,16 +119,19 @@ devices = DeviceManager.list_devices()
 filters, dim, heads, depth, mlp_dim = MORPH_MODELS[args.model_size]
 dropout, emb_dropout = args.tf_reg
 device = devices[args.device_idx] if devices else 'cpu'
+print(f'\n Running on devices[{args.device_idx}] = {device}')
+print(' > PyTorch version:', torch.__version__);
+print(' > Torch with CUDA support:', torch.cuda.is_available())
 
 # --- set the model configuration ---
 model_choice = args.model_choice
 model_size = args.model_size
 checkpoint = args.checkpoint
-checkpoint_path = os.path.join(loadpath_models, f'{model_choice}', checkpoint)
 
 # --- set the test data congfiguration ---
 test_dataset = args.test_dataset
 batch_size = args.batch_size
+print(f"\n > model_choice = {model_choice}, model_size = {model_size}, test_dataset = {test_dataset}, checkpoint = {checkpoint}, loadpath_models={loadpath_models}\n" )
 
 # --- set the batch sizes ---
 # setting it to half of the standalone model (trained on 2 GPUs)
@@ -136,7 +141,7 @@ batch_sizes = {'MHD': 16//2, 'DR': 64//2 , 'CFD1D': 128//2,                # pre
                'BE1D': 384 // 2, 'GSDR2D': 64 // 2, 'TGC3D': 16 // 2,      # finetraining sets
                'FNS_KF_2D': 64//2}                                         # finetraining sets
 batch_size = args.batch_size if args.batch_size is not None else batch_sizes[test_dataset]
-print(f'→ Selected Batch size for {test_dataset} is {batch_size}')
+print(f'→ Selected Batch size for {test_dataset} is {args.batch_size} provided -> {batch_size} selected')
 
 # --- norm_prefix - prefix of mu, var files ---
 norm_prefix = f"stats_{test_dataset.lower()}"
@@ -161,9 +166,69 @@ else: # for FM
     max_patches = 4096
     max_fields = 3
     max_components = 3
+print(f' > patch_size = {patch_size}, max_patches = {max_patches}, max_fields = {max_fields}, max_components = {max_components}')
+print(f' > ar_order = {args.ar_order} (e.g., 1 = one time step AR)')
+
+# +++ REVIN normalization +++
+if args.normalize:
+    print(f"\n   --> RevIN normalization with loadpath_muvar = {loadpath_muvar}")
+    #print(" > data  [0,1,:] =", test_data[0,1,:,:,:,:,:])
+    #print(" > input [1,:]   =", X_te[1,:,:,:,:,:,:])
+    #print(" > target[0,:]   = ",y_te[0,:,:,:,:,:])
+    test_data_original = test_data
+
+    # reorder axes [N, T, D, H, W, C, F] -> [N, T, F, C, D, H, W]
+    test_data_rs = test_data.transpose(0,1,6,5,2,3,4)
+
+    # REVIN setup
+    dataset_name = 'name' if test_dataset is None else test_dataset
+    print("      ",end="")
+    revin = RevIN(loadpath_muvar)
+
+    # move X to cpu
+    #X_original = X_te
+    #X_cpu = X_te.cpu().numpy()
+
+    # new norm_prefix - prefix of input mu, var files ---
+    norm_prefix = f"stats_{test_dataset.lower()}_inference"
+    revin.compute_stats(test_data_rs, prefix = norm_prefix)
+
+    # normalize input data
+    test_data_nrm = revin.normalize(test_data_rs, prefix = norm_prefix)
+    #test = torch.from_numpy(X_nrm).to(X_te.device)
+
+    # reorder axes [N, T, F, C, D, H, W] -> [N, T, D, H, W, C, F]
+    test_data = test_data_nrm.transpose(0,1,4,5,6,3,2)
+    print(f"   --> Normalized input dataset with shape = {test_data_original.shape} on {test_data_original.device} -> shape = {test_data.shape} on {test_data.device}")
+
+    if True:
+        # Check round‐trip via denormalize
+        # * using "denormalize"
+        recovered = revin.denormalize(test_data_nrm, prefix=norm_prefix)
+        max_error = 0.0
+        for i in range(recovered.shape[0]):
+            maxerror_i = np.max(np.abs(recovered[i] - test_data_rs[i]))  # saving some memory
+            max_error = max(maxerror_i, max_error)
+        print(f"   --> max-denormal-error = {max_error}")
+        # * using "RevIN.denormalize_testeval"
+        data_te = torch.from_numpy(test_data_nrm)
+        recovered = RevIN.denormalize_testeval(loadpath_muvar, norm_prefix, data_te, 
+                                               dataset = test_dataset)
+        data_te = torch.from_numpy(test_data_rs)
+        max_error = 0.0
+        for i in range(recovered.shape[0]):
+            maxerror_i = torch.max(torch.abs(recovered[i] - data_te[i]))  # saving some memory
+            max_error = max(maxerror_i, max_error)
+        print(f"   --> max-denormal-error = {max_error}")
+    print(" ")
+else:
+    print("   --> No normalization\n")
 
 #%% ---- Prepare test loader ----
-print(f'→[{test_dataset}] Dataset preparation...')
+#  - X_te = inputs  [N, k, F, C, D, H, W] : sequences of length ar_order 
+#  - y_te = targets [N,    F, C, D, H, W] : the next frame
+#  if normalized, then both inputs and targets are normalized
+print(f'→ [{test_dataset}] Dataset preparation...')
 te_preparer = FastARDataPreparer(ar_order = args.ar_order, set_name='Test')
 X_te, y_te = te_preparer.prepare(test_data) # also converts (N,T,D,H,W,C,F) -> (N,T,F,C,D,H,W)
 print(f'Images(N,T,F,C,D,H,W): {X_te.shape}, Targets(N,F,C,D,H,W): {y_te.shape}')
@@ -185,33 +250,56 @@ num_params_model = sum(p.numel() for p in model.parameters()) / 1e6
 print(f"→ NUMBER OF PARAMETERS OF THE ViT (in millions): "
       f"{num_params_model:.3g}")
 
-model_weights = torch.load(checkpoint_path, map_location=device, weights_only=True)
-state_dict = model_weights["model_state_dict"]
-if ("module." in next(iter(state_dict))):
-    state_dict = {k.replace("module.", "", 1): v for k, v in state_dict.items()}
-model.load_state_dict(state_dict)
+if checkpoint:
+    print(f" > loading weights from {checkpoint}")
+    checkpoint_path = os.path.join(loadpath_models, f'{model_choice}', checkpoint)
+    model_weights = torch.load(checkpoint_path, map_location=device, weights_only=True)
+    state_dict = model_weights["model_state_dict"]
+    if ("module." in next(iter(state_dict))):
+        state_dict = {k.replace("module.", "", 1): v for k, v in state_dict.items()}
+    model.load_state_dict(state_dict)
 model.to(device).eval()
 
 #%% Calculate metrics
-print(f"→[{test_dataset}] Evalutions Metrics...")
+print(f"→ [{test_dataset}] Evalutions Metrics...")
 mse_tot = mae_tot = 0.0
 n_samp = 0
 out_all, tar_all = [],[]
-# predictions from the trained model
+# ----------------------------------- #
+# predictions from the trained model  #
+# (tqdm adds progress bar)            #
+step = 0
 with torch.no_grad():
     for inp, tar in tqdm(test_loader):
         inp = inp.to(device)
+        # single-step prediction
         _, _, out = model(inp)
         out_all.append(out.detach().cpu())
         tar_all.append(tar)
+        if step % 1000 == 0 or step+1 == len(test_loader):
+            print(f' > single step prediction (step = {step}) with pred and target of dimensions {out.shape} and {tar.shape} with batch-size={batch_size}')
+        step = step + 1
+print(f" > done single-step prediction len(out) = {len(out_all)} with each of {out_all[0].shape}\n")
 out_all = torch.concat(out_all, dim = 0)
 tar_all = torch.concat(tar_all, dim = 0) 
 print(f'→ [N*(T-1),F,C,D,H,W] Predictions: Outputs: {out_all.shape} and Targets: {tar_all.shape}')
 
 # calculate MSE and MAE (normalized scale with samples = N*T)
 mse = F.mse_loss(out_all, tar_all, reduction='mean')
-mae = F.l1_loss(out_all, tar_all, reduction='mean')
+mae =  F.l1_loss(out_all, tar_all, reduction='mean')
 rmse = mse**0.5
+savepath_results_ = os.path.join(savepath_results, f'{test_dataset}')
+if False:
+    error_filename = os.path.join(savepath_results_,
+                   f'errors_MORPH-{model_size}_{model_choice}_ar{args.max_ar_order}.txt')
+    print(f" > write out MSE {mse} and MAE {mae} with {out_all.shape} along {out_all.size(0)} to a file {error_filename}")
+    with open(error_filename,"w") as fp:
+        for i in range(out_all.size(0)):
+            out_i = out_all[i,:,:,:,:,:]
+            tar_i = tar_all[i,:,:,:,:,:]
+            mse_i = F.mse_loss(out_i, tar_i, reduction='mean')
+            mae_i =  F.l1_loss(out_i, tar_i, reduction='mean')
+            fp.write(f"{i} {mse_i} {mae_i}\n")
 
 # reshape outputs and targets to shape of the test set
 td_out = torch.from_numpy(test_data[:,1:]) # after initial frame
@@ -221,11 +309,13 @@ tar_all_rs = tar_all.reshape(td_out.shape)
 print(f'→ [N,T-1,F,C,D,H,W] Reshaped Outputs: {out_all_rs.shape} and Targets: {tar_all_rs.shape}')
 
 # denormalize the outputs and targets
+print(f"\n   -> RevIN Denormalize with prefix = {norm_prefix}");
 outputs_denorm = RevIN.denormalize_testeval(loadpath_muvar, norm_prefix, out_all_rs,
                                             dataset = test_dataset)
+print(f'→ [N,T-1,F,C,D,H,W] Denormalized outputs of shape {outputs_denorm.shape}')
 targets_denorm = RevIN.denormalize_testeval(loadpath_muvar, norm_prefix, tar_all_rs, 
                                             dataset = test_dataset)
-print(f'→ [N,T-1,F,C,D,H,W] Denormalized outputs {outputs_denorm.shape} and targets shape {targets_denorm.shape}')
+print(f'→ [N,T-1,F,C,D,H,W] Denormalized targets of shape {targets_denorm.shape}\n')
 
 assert out_all_rs.shape == outputs_denorm.shape, 'Norm and Denorm shapes (Outputs) dont match'
 assert tar_all_rs.shape == targets_denorm.shape, 'Norm and Denorm shapes (Targets) dont match'
@@ -238,8 +328,7 @@ nrmse = Metrics3DCalculator.calculate_NRMSE(outputs_denorm, targets_denorm).mean
 print(f'→ RMSE: {rmse:.5f}, MAE: {mae:.5f}, MSE: {mse:.5f}'
       f' VRMSE: {vrmse:.5f}, NRMSE: {nrmse:.5f}')
 
-# Store the results
-savepath_results_ = os.path.join(savepath_results, f'{test_dataset}')
+# Store the results (mae, mse, rmse, nrmse, vrmse)
 os.makedirs(savepath_results_, exist_ok=True)
 metrics_str = (f" MAE: {mae:.5f}, MSE: {mse:.5f}, RMSE: {rmse:.5f},"
                f" NRMSE: {nrmse:.5f}, VRMSE: {vrmse:.5f}")
@@ -257,7 +346,7 @@ sim_tensor = torch.from_numpy(sim_rs).unsqueeze(0)  #(N=1,T,F,C,D,H,W)
 field_names = [f'field-{fi}' for fi in range(1, sim_tensor.shape[2] + 1)]
 slice_dim = 'd' if test_dataset not in ['CFD1D', 'DR1D', 'BE1D'] else '1d'
 
-print(f'→[{test_dataset}] Next step predictions...')
+print(f'\n→[{test_dataset}] Next step predictions for 0 .. {args.rollout_horizon-1}...')
 viz = Visualize3DPredictions(model, sim_tensor, device)
 figurename = f'pred_st_MORPH-{model_size}_{model_choice}_ar{args.max_ar_order}_chAll_samp{args.test_sample}'
 for t in range(args.rollout_horizon):
@@ -265,8 +354,11 @@ for t in range(args.rollout_horizon):
                               save_path=savepath_results_,
                               figname=f'{figurename}_t{t}.png')
 
+# ----------------------------------- #
 #%% Rollout predictions
-print(f'→[{test_dataset}] Rollout predictions...')
+# ----------------------------------- #
+print(f'\n→[{test_dataset}] Rollout predictions...')
+# This call also "roll out predictions"
 viz_roll = Visualize3DRolloutPredictions(model=model, test_dataset=sim_tensor,
                                          device=device,
                                          field_names=field_names,
