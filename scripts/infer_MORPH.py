@@ -181,7 +181,6 @@ if args.normalize:
     test_data_rs = test_data.transpose(0,1,6,5,2,3,4)
 
     # REVIN setup
-    dataset_name = 'name' if test_dataset is None else test_dataset
     print("      ",end="")
     revin = RevIN(loadpath_muvar)
 
@@ -190,6 +189,9 @@ if args.normalize:
     #X_cpu = X_te.cpu().numpy()
 
     # new norm_prefix - prefix of input mu, var files ---
+    #  compute stats, mu and variance, based on the input data
+    #  each (mu, variance) for each F on each trajectory 
+    #   -> each mu and var are of shape (T, F)
     norm_prefix = f"stats_{test_dataset.lower()}_inference"
     revin.compute_stats(test_data_rs, prefix = norm_prefix)
 
@@ -251,7 +253,7 @@ print(f"→ NUMBER OF PARAMETERS OF THE ViT (in millions): "
       f"{num_params_model:.3g}")
 
 if checkpoint:
-    print(f" > loading weights from {checkpoint}")
+    print(f" > loading weights from {checkpoint} (NOTE strict=False by default (A/B for LoRA exist for FT, but not for FM))")
     checkpoint_path = os.path.join(loadpath_models, f'{model_choice}', checkpoint)
     model_weights = torch.load(checkpoint_path, map_location=device, weights_only=True)
     state_dict = model_weights["model_state_dict"]

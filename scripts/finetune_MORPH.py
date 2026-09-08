@@ -54,6 +54,8 @@ parser.add_argument('--ft_dataset', choices=['DR1D','CFD2D','CFD3D-TURB', 'BE1D'
                      'GSDR2D', 'TGC3D','FNS_KF_2D'], type=str, default = 'DR1D', 
                     help = "Choose the finetuning set")
 
+parser.add_argument('--normalize', type=bool, default=False)
+
 # --- Finetune levels ---                     
 parser.add_argument('--ft_level1', action='store_true', help = "Level-1 finetuning (LoRA, PE, LN)")
 parser.add_argument('--ft_level2', action='store_true', help = "Level-2 finetuning (Encoder)")
@@ -143,6 +145,8 @@ elif args.ft_level1:
 else:
     raise ValueError("Select a fine-tuning level: --ft_level1/2/3 or --ft_level4")
 print(f"→ Set Level-{lev} fine-tuning")
+if lev == 1:
+    print(" >>>>> LORA <<<<<<")
 
 #%% Folder locations
 if args.dataset_root is None:
@@ -208,8 +212,55 @@ data_module = DataloaderChaos()
 print(f'Loading data from {datapaths[ft_dataset]}')
 train_data, val_data = data_module.load_data(ft_dataset, datapaths[ft_dataset], split = 'train')
 test_data = data_module.load_data(ft_dataset, datapaths[ft_dataset], split = 'test') 
-print(f"[{ft_dataset}] Shape of train: {train_data.shape}, Val: {val_data.shape}," 
-      f"Test data: {test_data.shape}")
+print(f"\n[{ft_dataset}] Shape of Training data: {train_data.shape}, Validation data: {val_data.shape}," 
+      f"Test data: {test_data.shape}\n")
+# +++ REVIN normalization +++
+if args.normalize:
+    print(f"\n   --> RevIN normalization with loadpath_muvar = {loadpath_muvar}")
+    train_data_original = train_data
+    val_data_original   = val_data
+    test_data_original  = test_data
+
+    # reorder axes [N, T, D, H, W, C, F] -> [N, T, F, C, D, H, W]
+    train_data_rs = train_data.transpose(0,1,6,5,2,3,4)
+    val_data_rs   =   val_data.transpose(0,1,6,5,2,3,4)
+    test_data_rs  =  test_data.transpose(0,1,6,5,2,3,4)
+
+    # REVIN setup
+    print("      ",end="")
+    revin = RevIN(loadpath_muvar)
+
+    # new norm_prefix - prefix of input mu, var files ---
+    #  compute stats, mu and variance, based on training data
+    norm_prefix = f"stats_{ft_dataset.lower()}_finetune"
+    revin.compute_stats(train_data_rs, prefix = norm_prefix)
+
+    # normalize input data
+    train_data_nrm = revin.normalize(train_data_rs, prefix = norm_prefix)
+    val_data_nrm   = revin.normalize(  val_data_rs, prefix = norm_prefix)
+    test_data_nrm  = revin.normalize( test_data_rs, prefix = norm_prefix)
+    #test = torch.from_numpy(X_nrm).to(X_te.device)
+
+    # reorder axes [N, T, F, C, D, H, W] -> [N, T, D, H, W, C, F]
+    train_data = train_data_nrm.transpose(0,1,4,5,6,3,2)
+    val_data   =   val_data_nrm.transpose(0,1,4,5,6,3,2)
+    test_data  =  test_data_nrm.transpose(0,1,4,5,6,3,2)
+    print(f"   --> Normalized training   dataset with shape = {train_data_original.shape} on {train_data_original.device} -> shape = {train_data.shape} on {train_data.device}")
+    print(f"   --> Normalized validation dataset with shape = {val_data_original.shape} on {val_data_original.device} -> shape = {val_data.shape} on {train_data.device}")
+    print(f"   --> Normalized test       dataset with shape = {test_data_original.shape} on {test_data_original.device} -> shape = {test_data.shape} on {train_data.device}\n")
+    if True:
+        # Check round‐trip via denormalize
+        # * using "RevIN.denormalize_testeval"
+        data_te = torch.from_numpy(test_data_nrm)
+        recovered = RevIN.denormalize_testeval(loadpath_muvar, norm_prefix, data_te, 
+                                               dataset = test_dataset)
+        data_te = torch.from_numpy(test_data_rs)
+        max_error = 0.0
+        for i in range(recovered.shape[0]):
+            maxerror_i = torch.max(torch.abs(recovered[i] - data_te[i]))  # saving some memory
+            max_error = max(maxerror_i, max_error)
+        print(f"   --> max-denormal-testerror(TEST) = {max_error}")
+
 
 # ---- determine data configuration based on ----
 patch_size  = 8
@@ -269,10 +320,10 @@ ft_tr = DatasetforDataloader(X_tr, y_tr)
 ft_va = DatasetforDataloader(X_va, y_va)
 ft_te = DatasetforDataloader(X_te, y_te)
 
-ft_tr_loader = DataLoader(ft_tr, batch_size=batch_size, shuffle=True)
-ft_va_loader = DataLoader(ft_va, batch_size=batch_size, shuffle=False)
-ft_te_loader = DataLoader(ft_te, batch_size=batch_size, shuffle=False)
-print(f'→ Length dataloader: Tr {len(ft_tr_loader)}, Val {len(ft_va_loader)}')
+ft_tr_loader = DataLoader(ft_tr, batch_size=batch_size, shuffle=True)   # training
+ft_va_loader = DataLoader(ft_va, batch_size=batch_size, shuffle=False)  # validating
+ft_te_loader = DataLoader(ft_te, batch_size=batch_size, shuffle=False)  # testing
+print(f'→ Length dataloader: Training {len(ft_tr_loader)}, Validating {len(ft_va_loader)}, Testing {len(ft_te_loader)}')
     
 #%% Fine-tuning setup
 from src.utils.select_fine_tuning_parameters import SelectFineTuningParameters
@@ -305,14 +356,21 @@ if args.ckpt_from == 'FM':
     if state_dict and next(iter(state_dict)).startswith("module.") and args.parallel == 'no':
         print("→ Stripping 'module.' from checkpoints")
         state_dict = {k.replace("module.", "", 1): v for k, v in state_dict.items()}
+    print(f" > state_dict: {checkpoint_path}")
+    for k, v in state_dict.items():
+        print(f"  + {k:<60}\t of shape = {v.shape}")
         
-    # strict=False because ft_model has extra LoRA params (A/B) not in ckpt
-    missing, unexpected = target.load_state_dict(state_dict, strict=True)
+    if lev == 1:
+        # strict=False because ft_model has extra LoRA params (A/B) not in ckpt
+        print(" > check-pointed weight will not have A/B for LORA -> load(strict=False)")
+        missing, unexpected = target.load_state_dict(state_dict, strict=False)
+    else:
+        print(" > check-pointing 2~4 does not need A/B for LORA -> load(strict=True)")
+        missing, unexpected = target.load_state_dict(state_dict, strict=True)
     
     # sanity print
-    print("Missing keys (expected: LoRA A/B etc.):",
-          [k for k in missing if k.endswith((".A", ".B")) or ".lora" in k])
-    print("Unexpected keys:", unexpected)
+    print("Missing keys:", missing)
+    print("Unexpected keys:", unexpected,"\n")
     print(f"→ Resumed from {checkpoint_path}, starting at epoch {start_epoch}")
     
 elif args.ckpt_from == 'FT':
@@ -330,6 +388,11 @@ elif args.ckpt_from == 'FT':
         state_dict = {k.replace("module.", "", 1): v for k, v in state_dict.items()}
         
     target.load_state_dict(state_dict, strict=True)
+    
+    # sanity print
+    print("Missing keys (expected: LoRA A/B etc.):",
+          [k for k in missing if k.endswith((".A", ".B")) or ".lora" in k])
+    print("Unexpected keys:", unexpected,"\n")
     
     # set optimizer from previous checkpoint
     optimizer.load_state_dict(ckpt["optimizer_state_dict"])
@@ -377,9 +440,9 @@ for epoch in range(start_epoch, n_epochs):
                           "model_state_dict": ft_model.state_dict(),
                           "optimizer_state_dict": optimizer.state_dict()}
             if args.overwrite_weights:
-                ckpt_path = f"{model_path}_tot-trajs{n_traj}_tot-eps{n_epochs}.pth"
+                ckpt_path = f"{model_path}_tot-trajs{n_traj}_tot-eps{n_epochs}_finetuned.pth"
             else:
-                ckpt_path = f"{model_path}_tot-trajs{n_traj}_tot-eps{n_epochs}_ep{epoch+1}.pth"
+                ckpt_path = f"{model_path}_tot-trajs{n_traj}_tot-eps{n_epochs}_ep{epoch+1}_finetuned.pth"
             torch.save(checkpoint, ckpt_path)
             print(f" Saved checkpoint: {ckpt_path}")
     
@@ -403,7 +466,7 @@ for epoch in range(start_epoch, n_epochs):
 del X_tr, y_tr, X_va, y_va
 
 #%% Calculate metrics
-print(f"→[{ft_dataset}] Evalutions Metrics...")
+print(f"\n→[{ft_dataset}] Evalutions Metrics...")
 mse_tot = mae_tot = 0.0
 n_samp = 0
 out_all, tar_all = [],[]
@@ -411,7 +474,7 @@ out_all, tar_all = [],[]
 with torch.no_grad():
     for inp, tar in tqdm(ft_te_loader):
         inp = inp.to(device)
-        out = ft_model(inp)
+        _, _, out = ft_model(inp)
         out_all.append(out.detach().cpu())
         tar_all.append(tar)
 out_all = torch.concat(out_all, dim = 0)
@@ -431,6 +494,7 @@ tar_all_rs = tar_all.reshape(td_out.shape)
 print(f'→ [N,T-1,F,C,D,H,W] Reshaped Outputs: {out_all_rs.shape} and Targets: {tar_all_rs.shape}')
 
 # denormalize the outputs and targets
+print(f"\n   -> RevIN Denormalize with prefix = {norm_prefix}");
 outputs_denorm = RevIN.denormalize_testeval(loadpath_muvar, norm_prefix, out_all_rs,
                                             dataset = ft_dataset)
 targets_denorm = RevIN.denormalize_testeval(loadpath_muvar, norm_prefix, tar_all_rs, 

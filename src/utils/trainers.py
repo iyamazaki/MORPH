@@ -14,7 +14,8 @@ class Trainer:
         save_batch_freq = 1000
         n_batches   = 0
         start_time  = time.time()
-        
+ 
+        print("\n > train_singlestep(window_size={window_size})")
         for i, (images, targets) in enumerate(train_loader):
             images = images.to(device, non_blocking = True)
             targets = targets.to(device, non_blocking = True)
@@ -41,7 +42,7 @@ class Trainer:
             if is_main_process():
                 if n_batches < 21:
                     elapsed_0 = (time.time() - start_time) / 60
-                    print(f'[Batch no. {n_batches}, Cumtime={elapsed_0:.3f}min, Images(N,F,C,D,H,W):' 
+                    print(f'[Batch no. {n_batches}/{len(train_loader)}] Cumtime={elapsed_0:.3f}min, Images(N,F,C,D,H,W):' 
                           f'{images.shape}, Targets(N,F,C,D,H,W): {targets.shape}'
                           f' Batch loss: {loss.item():.5f}')
             
@@ -54,7 +55,7 @@ class Trainer:
                     avg_win = window_loss  / window_size
                     window_loss = 0.0
         
-                    print(f"Cumtime={elapsed:.2f} min, Batches={n_batches} | "
+                    print(f"[Batch no. {n_batches}/{len(train_loader)}] Cumtime={elapsed:.2f} min, Batches={n_batches} | "
                           f"Overall Avg Loss={avg_all:.5f} | "
                          f"Window Avg Loss={avg_win:.5f}")
                 
@@ -84,6 +85,7 @@ class Trainer:
         # zero out grads before we start accumulating
         optimizer.zero_grad()
 
+        print("\n > singlestep_accumulate:")
         for i, (images, targets) in enumerate(train_loader):
             images = images.to(device, non_blocking = True)
             targets = targets.to(device, non_blocking = True)
@@ -197,6 +199,7 @@ class Trainer:
         window_size = 1000
         n_batches = 0
         start_time  = time.time()
+        print("\n > validate_singlestep:")
         with torch.no_grad():
             for images, targets in val_loader:
                 images = images.to(device, non_blocking = True)

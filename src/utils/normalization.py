@@ -25,11 +25,15 @@ class RevIN:
         # reorder to (N, F, T, C, D, H, W)
         data_re = data.transpose(0, 2, 1, 3, 4, 5, 6)
         N, F, T, C, D, H, W = data_re.shape
+        print(f"       > Transposed: {data.shape} to {data_re.shape}")
 
         # flatten spatial-temporal dims
         flat = data_re.reshape(N, F, -1)
+        print(f"       > Flattened : to {flat.shape}")
         mu = flat.mean(axis=2)       # (N, F)
         var = flat.var(axis=2)       # (N, F)
+        print(f"         > mu       shape of {mu.shape}")
+        print(f"         > variance shape of {mu.shape}")
 
         # save
         mu_path = os.path.join(self.stats_folder, f'{prefix}_mu.npy')

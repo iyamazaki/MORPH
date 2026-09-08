@@ -84,6 +84,7 @@ class DR1DDataLoader:
         print(f'Selecting only 1 file: {fname}')
         
         fullpath = os.path.join(split_path, fname)
+        print(f'Reading from: {fullpath}')
         with h5py.File(fullpath, 'r') as f5:
             data = f5['tensor'][...] # (10000, 101, 1024)
 

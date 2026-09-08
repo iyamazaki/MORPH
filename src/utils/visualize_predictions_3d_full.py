@@ -82,8 +82,20 @@ class Visualize3DPredictions:
                 mse_ip = (input_slice  - pred_slice) ** 2
                 
                 # common scale for plotting
-                vmin, vmax = input_slice.min(), input_slice.max()
+                vmin_inp, vmax_inp = input_slice.min(), input_slice.max()
+                vmin_tar, vmax_tar = target_slice.min(), target_slice.max()
+                vmin_pre, vmax_pre = pred_slice.min(), pred_slice.max()
+
+                vmin_out = min(vmin_tar, vmin_pre)
+                vmax_out = max(vmax_tar, vmax_pre)
+                vmin = min(vmin_inp, vmin_out)
+                vmax = max(vmax_inp, vmax_out)
                 
+                vmin_tp, vmax_tp = mse_tp.min(), mse_tp.max()
+                vmin_ip, vmax_ip = mse_ip.min(), mse_ip.max()
+                vmin_er = min(vmin_tp, vmin_ip)
+                vmax_er = max(vmax_tp, vmax_ip)
+
                 # Choose colormap based on channel
                 if field == 0:
                     cmap = 'viridis'
@@ -103,14 +115,21 @@ class Visualize3DPredictions:
                         # img is a 1D array in this case
                         ax.plot(img, label=name)
                         ax.set_title(f'{name} Ch{field} ({slice_info})', fontsize=18)
-                        ax.set_ylim(vmin, vmax)
+                        if col == 0:
+                            ax.set_ylim(vmin_inp, vmax_inp)
+                        elif col < 3:
+                            ax.set_ylim(vmin_out, vmax_out)
+                        elif col == 3:
+                            ax.set_ylim(vmin_tp, vmax_tp)
+                        else:
+                            ax.set_ylim(vmin_ip, vmax_ip)
                         ax.grid(True)
                         ax.legend()
                     else:
                         if col < 3:
                             im = ax.imshow(img, cmap=cmap, vmin=vmin, vmax=vmax)
                         else:
-                            im = ax.imshow(img, cmap=cmap, vmin=vmin, vmax=vmax)  # 10% of the scale
+                            im = ax.imshow(img, cmap=cmap, vmin=vmin_er, vmax=vmax_er)  # 10% of the scale
                         ax.set_title(f'{name} Ch{field} ({slice_info})', fontsize = 18)
                         ax.axis('off')
                         fig.colorbar(im, ax=ax)
