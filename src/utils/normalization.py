@@ -45,9 +45,9 @@ class RevIN:
         self.mu = mu
         self.var = var
         print(f"      * mu(mean)      with size ({mu.shape})")
-        print(f"      *               = {mu}")
+        #print(f"      *               = {mu}")
         print(f"      * var(variance) with size ({var.shape})")
-        print(f"      *               = {var}")
+        #print(f"      *               = {var}")
         
 
     def normalize(self, batch, prefix='stats'):
@@ -93,7 +93,7 @@ class RevIN:
         denorm = batch * np.sqrt(var_b + self.eps) + mu_b
         return denorm.transpose(0, 2, 1, 3, 4, 5, 6)
     
-    def denormalize_testeval(loadpath_muvar, norm_prefix, test_data, dataset,
+    def denormalize_testeval(loadpath_muvar, norm_prefix, test_data, dataset, eps=1.e-6,
                              muvar_portion = None):
                 
         # mu and var paths
@@ -119,7 +119,7 @@ class RevIN:
         
         # Tranpose (N,T,F,C,D,H,W) -> (N,F,T,C,D,H,W)
         test_data_tr = test_data.permute(0, 2, 1, 3, 4, 5, 6) 
-        print(f'[N,T,F,C,D,H,W] → [N,T,F,C,D,H,W]  Permuted test data for denorm. {test_data_tr.shape}')
+        print(f'[N,T,F,C,D,H,W] → [N,F,T,C,D,H,W]  Permuted test data for denorm. {test_data_tr.shape}')
         
         # modify mu and var for the data shape
         mu_b = mu_test[..., None, None, None, None, None] # (N,F,1,1,1,1,1)
@@ -128,7 +128,7 @@ class RevIN:
         
         # denormalize
         mu_b, var_b = torch.from_numpy(mu_b), torch.from_numpy(var_b)
-        test_data_denorm = test_data_tr * torch.sqrt(var_b + 1e-8) + mu_b
+        test_data_denorm = test_data_tr * torch.sqrt(var_b + eps) + mu_b
         print(f'[N,F,T,C,D,H,W] Denormalized shape {test_data_denorm.shape}')
         
         # Tranpose back (N,F,T,C,D,H,W) -> (N,T,F,C,D,H,W)

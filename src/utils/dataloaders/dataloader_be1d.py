@@ -74,14 +74,14 @@ class BE1DDataLoader:
     
     def load_split(self, selected_idx, split):
         split_path = os.path.join(self.data_path, split)
-        print(f" > In load_split(split_path = {split_path}")
+        print(f" > In load_split(split_path = {split_path})")
         files = [f for f in os.listdir(split_path)
                  if f.endswith('.h5') or f.endswith('.hdf5')]
 
         if not files:
             raise FileNotFoundError(f"No HDF5 files found in {split_path}")
         for file_i in files:
-            print(f" > read {file_i}")
+            print(f" > file: {file_i}")
         print("")
 
         fname = files[selected_idx]

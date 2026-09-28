@@ -32,7 +32,8 @@ from src.utils.normalization import RevIN
 datasets = ["DR2d_data_pdebench","MHD3d_data_thewell","1dcfd_pdebench","2dSW_pdebench",
             "2dcfd_ic_pdebench","3dcfd_pdebench","1ddr_pdebench","2dcfd_pdebench",
             "3dcfd_turb_pdebench","1dbe_pdebench","2dgrayscottdr_thewell",
-            "3dturbgravitycool_thewell","2dFNS_KF_pdegym"]
+            "3dturbgravitycool_thewell","2dFNS_KF_pdegym",
+            "bracket_problem_argent"]
 
 # --- Pretuning sets ---
 datapath_dr = os.path.join(project_root,'datasets', 'normalized_revin', datasets[0])
@@ -50,13 +51,15 @@ datapath_be1d = os.path.join(project_root,'datasets', 'normalized_revin', datase
 datapath_gsdr2d = os.path.join(project_root,'datasets', 'normalized_revin', datasets[10])
 datapath_tgc3d = os.path.join(project_root,'datasets', 'normalized_revin', datasets[11])
 datapath_fns_kf_2d = os.path.join(project_root,'datasets', 'normalized_revin', datasets[12])
+datapath_gfm = os.path.join(project_root,'datasets', 'normalized_revin', datasets[13])
 
 datapaths = {'MHD': datapath_mhd, 'DR' : datapath_dr,'CFD1D' : datapath_cfd1d,
-'CFD2D-IC': datapath_cfd2dic, 'CFD3D': datapath_cfd3d, 'SW': datapath_sw2d,
+             'CFD2D-IC': datapath_cfd2dic, 'CFD3D': datapath_cfd3d, 'SW': datapath_sw2d,
              'DR1D': datapath_dr1d ,'CFD2D':datapath_cfd2d, 
              'CFD3D-TURB': datapath_cfd3d_turb, 'BE1D': datapath_be1d,
              'GSDR2D': datapath_gsdr2d, 'TGC3D': datapath_tgc3d,
-             'FNS_KF_2D': datapath_fns_kf_2d}
+             'FNS_KF_2D': datapath_fns_kf_2d,
+             'GFM': datapath_gfm}
 # savepaths
 savepath_results = os.path.join(project_root, "experiments", "results", "test")
 os.makedirs(savepath_results, exist_ok=True)
@@ -92,13 +95,13 @@ parser = argparse.ArgumentParser(description="Run inference on trained ViT3D mod
 # main
 parser.add_argument('--model_choice', choices=['MHD','DR','CFD1D','CFD2D-IC','CFD3D',
                     'SW','DR1D','CFD2D','CFD3D-TURB', 'BE1D', 'GSDR2D' ,'TGC3D','FNS_KF_2D', 
-                    'FM'], type = str, default = 'MHD', help = 'Select the model to test')
+                    'FM','GFM'], type = str, default = 'MHD', help = 'Select the model to test')
 parser.add_argument('--model_size', type=str, choices = list(MORPH_MODELS.keys()),
                     default='Ti', help='choose from Ti, S, M, L')
 parser.add_argument('--checkpoint', type=str, help="Path to saved .pth state dict")
 parser.add_argument('--test_dataset', choices=['MHD','DR','CFD1D','CFD2D-IC','CFD3D',
                     'SW','DR1D','CFD2D','CFD3D-TURB', 'BE1D', 'GSDR2D', 'TGC3D',
-                    'FNS_KF_2D'], 
+                    'FNS_KF_2D','GFM'], 
                     type=str, default = 'MHD', help = 'Select the test dataset')
 parser.add_argument('--ar_order', type=int, default=1, help = 'Autoregressive order of the data')
 parser.add_argument('--rollout_horizon', type = int, default = 10, help = 'Visualization: single step & rollouts')
@@ -107,6 +110,10 @@ parser.add_argument('--batch_size', type=int, help="Batch size for test loader")
 parser.add_argument('--test_sample', type=int, default=0, help='Sample to visualize')
 
 parser.add_argument('--normalize', type=bool, default=False)
+# > for GFM
+parser.add_argument('--num_query',    type=int, default=3000)
+parser.add_argument('--num_geometry', type=int, default=0)
+parser.add_argument('--num_dataset',  type=int, default=-1)
 
 # model related
 parser.add_argument('--tf_reg', nargs=2, type=float, metavar=('dropout','emb_dropout'),
@@ -139,7 +146,7 @@ batch_sizes = {'MHD': 16//2, 'DR': 64//2 , 'CFD1D': 128//2,                # pre
                'CFD2D-IC': 16 //2, 'CFD3D': 4 //2 , 'SW': 64 //2,          # pretraining sets
                'DR1D': 384 // 2, 'CFD2D': 64 // 2, 'CFD3D-TURB': 16 // 2,  # finetraining sets
                'BE1D': 384 // 2, 'GSDR2D': 64 // 2, 'TGC3D': 16 // 2,      # finetraining sets
-               'FNS_KF_2D': 64//2}                                         # finetraining sets
+               'FNS_KF_2D': 64//2, 'GFM': 64 // 2}                         # finetraining sets
 batch_size = args.batch_size if args.batch_size is not None else batch_sizes[test_dataset]
 print(f'→ Selected Batch size for {test_dataset} is {args.batch_size} provided -> {batch_size} selected')
 
@@ -151,16 +158,35 @@ print(f'→ Selected Model MORPH-{model_choice}-{model_size} for Dataset {test_d
 print("→ Loading test dataset...")
 data_module = DataloaderChaos()
 # import the inflated test data (N,T,D,H,W,C,F)
-test_data = data_module.load_data(test_dataset, datapaths[test_dataset], split = 'test') 
+num_query = args.num_query
+num_geometry = args.num_geometry
+num_dataset  = args.num_dataset
+test_data = data_module.load_data(test_dataset, datapaths[test_dataset], split = 'test',
+                                  num_data = num_dataset, num_geoms = num_geometry, num_queries = num_query) 
 print(f"→ [{test_dataset}] Shape of test data: {test_data.shape}")
-
+if test_dataset == "GFM":
+    if True:
+        # query points, followed by geometry points
+        print(f" > GFM: {num_query} query points and {num_geometry} geometry points in test_data of shape {test_data.shape}")
+        #print(f" >  {test_data[:,:,:num_query,:,:,:,:]} of original size {test_data.shape}\n")
+        #print(f" >  {test_data[:,:,num_query:,:,:,:,:]} of original size {test_data.shape}\n")
+    else:
+        # Find query points in the dataset (shuffled)
+        # For now, I am assuming query points, followed by geometry points
+        query_markers = test_data[:,:,:,:,:,:,-1]
+        # query-ids is 7d array with test_data[id] := test_data[id[0],id[1],id[2],id[3],id[4],id[5],id[6]] is a query point
+        query_ids = np.array(np.where(query_markers == 1))
+        print(f" > GFM: look for query points in the dataset")
+        print(f" >    : test_data with shape = {test_data.shape} and xx queries")
+        print(f"query_markers: {query_markers.shape}")
+        print(f"query_id     :\n {query_ids} with shape of {query_ids.shape}")
+        print(f"{test_data[query_ids].shape}")
 # ---- determine data configuration based on {model_choice} ----
 if model_choice != 'FM': # for standalone models
     patch_size  = DATA_CONFIG[test_dataset]['patch_size']
     max_patches = DATA_CONFIG[test_dataset]['max_patches']
     max_fields = DATA_CONFIG[test_dataset]['fields']
     max_components = DATA_CONFIG[test_dataset]['components']
-    
 else: # for FM
     patch_size  = 8
     max_patches = 4096
@@ -237,8 +263,16 @@ print(f'Images(N,T,F,C,D,H,W): {X_te.shape}, Targets(N,F,C,D,H,W): {y_te.shape}'
 test_ds = DatasetforDataloader(X_te, y_te)
 test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False)
 print(f'→ Length dataloader: {len(test_loader)}')
-                         
+
 #%% ---- Model init and load weights ----
+print(f" model: (dim={dim} depth={depth}, heads={heads},{args.heads_xa} mlp={mlp_dim}"
+      f" max_fields={max_fields} max_components={max_components} patch={patch_size},{max_patches} dropout={dropout},{emb_dropout})")
+#if max_fields < y_te.shape[1]:
+#    print(f"\n ** ERROR: field size is too big ({y_te.shape[1]} > max_fields = {max_fields}) **\n")
+#    sys.exit(0)
+if max_components < y_te.shape[2]:
+    print(f"\n ** ERROR: component size is too big ({y_te.shape[2]} > max_components = {max_components}) **\n")
+    sys.exit(0)
 model = ViT3DRegression(patch_size = patch_size, dim = dim, depth = depth,
         heads = heads, heads_xa = args.heads_xa, mlp_dim = mlp_dim,
         max_components = max_components, conv_filter = filters, 
@@ -246,7 +280,7 @@ model = ViT3DRegression(patch_size = patch_size, dim = dim, depth = depth,
         max_patches = max_patches, max_fields = max_fields,
         dropout = dropout, emb_dropout = emb_dropout,
         lora_r_attn = 0, lora_r_mlp = 0,
-        lora_alpha = None, lora_p = 0.0).to(device)
+        lora_alpha = None, lora_p = 0.0, verbose = True).to(device)
 
 num_params_model = sum(p.numel() for p in model.parameters()) / 1e6
 print(f"→ NUMBER OF PARAMETERS OF THE ViT (in millions): "
@@ -275,6 +309,7 @@ with torch.no_grad():
     for inp, tar in tqdm(test_loader):
         inp = inp.to(device)
         # single-step prediction
+        print(f"inp={inp.shape}")
         _, _, out = model(inp)
         out_all.append(out.detach().cpu())
         tar_all.append(tar)
@@ -285,7 +320,11 @@ print(f" > done single-step prediction len(out) = {len(out_all)} with each of {o
 out_all = torch.concat(out_all, dim = 0)
 tar_all = torch.concat(tar_all, dim = 0) 
 print(f'→ [N*(T-1),F,C,D,H,W] Predictions: Outputs: {out_all.shape} and Targets: {tar_all.shape}')
-
+if test_dataset == "GFM":
+    # Filter out geometry points so that only query points are evaluated
+    out_all = out_all[:,:,:,0:num_query,::]
+    tar_all = tar_all[:,:,:,0:num_query,::]
+    print(f'  > Filter out geometry points for GFM({num_query} + {num_geometry}): [N*(T-1),F,C,D,H,W] Predictions: Outputs: {out_all.shape} and Targets: {tar_all.shape}')
 # calculate MSE and MAE (normalized scale with samples = N*T)
 mse = F.mse_loss(out_all, tar_all, reduction='mean')
 mae =  F.l1_loss(out_all, tar_all, reduction='mean')
@@ -306,6 +345,11 @@ if False:
 # reshape outputs and targets to shape of the test set
 td_out = torch.from_numpy(test_data[:,1:]) # after initial frame
 td_out = td_out.permute(0, 1, 6, 5, 2, 3, 4) # (N,T,D,H,W,C,F) -> (N,T,F,C,D,H,W)
+print(f'→ [N,T-1,F,C,D,H,W] Permute Input: {td_out.shape}')
+if test_dataset == "GFM":
+    # Filter out geometry points so that only query points are evaluated
+    td_out = td_out[:,:,:,:,0:num_query,::]
+    print(f' > Filter out Geometry Points: [N,T-1,F,C,D,H,W] Permute Input: {td_out.shape}')
 out_all_rs = out_all.reshape(td_out.shape)
 tar_all_rs = tar_all.reshape(td_out.shape)
 print(f'→ [N,T-1,F,C,D,H,W] Reshaped Outputs: {out_all_rs.shape} and Targets: {tar_all_rs.shape}')

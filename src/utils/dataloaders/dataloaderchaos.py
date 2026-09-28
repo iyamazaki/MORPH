@@ -12,10 +12,12 @@ from src.utils.dataloaders.dataloader_gsdr2d import GSDR2dDataLoader
 from src.utils.dataloaders.dataloader_tgc3d import TGC3dDataLoader
 from src.utils.dataloaders.dataloader_fns_kf_2d import FNSKF2dDataLoader
 
+from src.utils.dataloaders.dataloader_gfm import GFMDataLoader
+
 class DataloaderChaos():
     
     @staticmethod
-    def load_data(dataset_name, loadpath, split):
+    def load_data(dataset_name, loadpath, split, patch, num_data, num_geoms, num_queries):
         
         # --- Pre-training datasets ----    
         if dataset_name == 'MHD':
@@ -136,6 +138,23 @@ class DataloaderChaos():
                 return test_data
             else:
                 train_data, val_data = dataset.split_train()
+                return train_data, val_data
+            
+        # --- Geometric datasets ----    
+        elif dataset_name == 'GFM':
+            # output: [N, T, D, H, W, C, F]
+            dataset = GFMDataLoader(loadpath) 
+            idx = 0 # bracket_forTrain.h5
+            #idx = 1 # bracket_forTrain_small
+            use_mu = True
+            if split == 'test':
+                test_data = dataset.split_test(selected_idx = idx, patch = patch, num_data = num_data, num_geoms = num_geoms, num_queries = num_queries,
+                                               use_mu = use_mu)
+                return test_data
+            else:
+                val_ratio = 1.0
+                train_data, val_data = dataset.split_train(selected_idx = idx, patch = patch, num_data = num_data, num_geoms = num_geoms, num_queries = num_queries,
+                                                           use_mu = use_mu, val_ratio = val_ratio)
                 return train_data, val_data
             
             

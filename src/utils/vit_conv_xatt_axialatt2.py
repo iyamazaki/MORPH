@@ -23,7 +23,8 @@ class ViT3DRegression(nn.Module):
                  lora_alpha = None,
                  lora_p = 0.0,
                  model_size = 'Ti',
-                 activated_ar1k = False):
+                 activated_ar1k = False,
+                 verbose = False):
         super().__init__()
         
         # patch_size to be int or tuple
@@ -42,8 +43,9 @@ class ViT3DRegression(nn.Module):
         
         # Patch embedding on conv layers
         self.patch_embedding = HybridPatchEmbedding3D(patch_size=self.patch_size,
-                               max_components = max_components, conv_filter=conv_filter,
-                               embed_dim=dim, heads_xa=heads_xa)
+                               max_components = max_components,
+                               conv_filter=conv_filter,
+                               embed_dim=dim, heads_xa=heads_xa, verbose=verbose)
 
         # Positional embedding (time slices, spatial linear interpolation)
         if model_size == 'L' and max_ar > 1:

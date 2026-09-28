@@ -5,13 +5,14 @@ from src.utils.crossattention_fields import FieldCrossAttention
 from src.utils.convolutional_operator import ConvOperator
 
 class HybridPatchEmbedding3D(nn.Module):
-    def __init__(self, patch_size, max_components, conv_filter, embed_dim, heads_xa):
+    def __init__(self, patch_size, max_components, conv_filter, embed_dim, heads_xa, verbose):
         super().__init__()
         self.patch_size  = patch_size
         self.embed_dim   = embed_dim
         self.conv_filter = conv_filter
         self.heads_xa = heads_xa
         self.max_components = max_components
+        self.verbose = verbose
         
         pD, pH, pW = patch_size
         self.patch_size = (pD, pH, pW)
@@ -43,7 +44,7 @@ class HybridPatchEmbedding3D(nn.Module):
         #print(f"[Step1] after conv_features: {x.shape}")  # (B*t*F, filters,D,H,W)
 
         # 2) patchify → (B*t*F, n, filters*patch_vol)
-        x = custom_patchify_3d(x, self.patch_size)
+        x = custom_patchify_3d(x, self.patch_size, self.verbose)
         #print(f"[Step2] after patchify: {x.shape}")  # (B*t*F, n, filters*p^3)
         n_patches, features = x.shape[1], x.shape[2]
         

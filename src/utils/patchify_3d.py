@@ -1,4 +1,4 @@
-def custom_patchify_3d(x, patch_size):
+def custom_patchify_3d(x, patch_size, verbose):
     """
     Flexible 3D patch extraction with debug prints:
       - patch_size: int or (pD, pH, pW)
@@ -13,13 +13,15 @@ def custom_patchify_3d(x, patch_size):
         pz, py, px = patch_size
     else:
         pz = py = px = patch_size
-    # print(f"[patchify] requested patch size: pz={pz}, py={py}, px={px}")
+    if verbose:
+        print(f"[patchify] requested patch size: pz={pz}, py={py}, px={px}")
 
     # ——— 2) adjust for small axes ———
     pz = pz if D >= pz else D
     py = py if H >= py else H
     px = px if W >= px else W
-    # print(f"[patchify] adjusted patch size: pz={pz}, py={py}, px={px}")
+    if verbose:
+        print(f"[patchify] adjusted  patch size: pz={pz}, py={py}, px={px}")
 
     # ——— 3) compute number of patches per axis ———
     nz, ny, nx = D // pz, H // py, W // px

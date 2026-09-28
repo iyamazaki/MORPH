@@ -1,13 +1,44 @@
 import torch
-import random
 import time
+import random
+import math
 from src.utils.main_process_ddp import is_main_process
 import torch.cuda.amp as amp
+import numpy as np
 
 class Trainer:
+
+    @staticmethod
+    def reshape_data(name, outputs, patch, num_queries):
+        print(f" > reshape_data({name}) with original shape {outputs.shape}")
+        num_queries_p=patch*num_queries
+        # only query points => [:num_queries_p]
+        # no flags => [0:4]
+        if outputs.shape[2] > 1:
+            # only (x,y,z, sdf), removing mu = (Fx,Fy,Fz, mass)
+            outputs = outputs[:,0:4,0,:num_queries_p,:,:]
+            #outputs = outputs[:,:,0,:num_queries_p,:,:]
+        else:
+            outputs = outputs[:,0:4,:,:num_queries_p,:,:]
+            #outputs = outputs[:,:,:,:num_queries_p,:,:]
+        if patch > 1:
+            # average over patch
+            batched_shape = list(outputs.shape)
+            batched_shape[2] = batched_shape[2] // patch
+            batched_shape.insert(3, patch)
+            #with np.printoptions(formatter={'float': '{:0.2e}'.format}):
+            #    print(f"\n  ** >\n{outputs[0,:, 0:10, 0,0]}\n")
+            batched_outputs = outputs.view(*batched_shape)
+            outputs = batched_outputs.mean(dim=3)
+        #with np.printoptions(formatter={'float': '{:0.2e}'.format}):
+        #    print(f"\n     >\n{outputs[0,:, 0:10, 0,0]}\n")
+        print(f"   ---> keeping only {num_queries} query points => {outputs.shape}")
+        return outputs
+
     @staticmethod
     def train_singlestep(model, train_loader, criterion, optimizer, device, 
-                         epoch, scheduler, model_path, save_batch_ckpt, save_batch_freq):
+                         epoch, scheduler, model_path, save_batch_ckpt, save_batch_freq,
+                         patch, num_queries):
         model.train()
         running_loss, window_loss = 0.0, 0.0
         window_size = 250
@@ -15,7 +46,7 @@ class Trainer:
         n_batches   = 0
         start_time  = time.time()
  
-        print("\n > train_singlestep(window_size={window_size})")
+        print(f"\n > train_singlestep(window_size={window_size})")
         for i, (images, targets) in enumerate(train_loader):
             images = images.to(device, non_blocking = True)
             targets = targets.to(device, non_blocking = True)
@@ -29,6 +60,14 @@ class Trainer:
             # Zero grads once per iteration (before forward)
             optimizer.zero_grad()
             _, _, outputs = model(images)
+            if num_queries > 0:
+                # For GFM, only use query points (and filter out geometry points)
+                outputs = Trainer.reshape_data("outputs", outputs, patch, num_queries)
+                targets = Trainer.reshape_data("targets", targets, patch, num_queries)
+                #num_queries_p=patch*num_queries
+                #if outputs.shape[2] > 1:
+                #    outputs = outputs[:,:,0,:num_queries_p,:,:]
+                #    targets = targets[:,:,0,:num_queries_p,:,:]
             loss = criterion(outputs, targets)
             loss.backward()
             optimizer.step()
@@ -42,7 +81,7 @@ class Trainer:
             if is_main_process():
                 if n_batches < 21:
                     elapsed_0 = (time.time() - start_time) / 60
-                    print(f'[Batch no. {n_batches}/{len(train_loader)}] Cumtime={elapsed_0:.3f}min, Images(N,F,C,D,H,W):' 
+                    print(f'[Batch no. {n_batches}/{len(train_loader)}] Cumtime={elapsed_0:.3f} min, Images(N,F,C,D,H,W):' 
                           f'{images.shape}, Targets(N,F,C,D,H,W): {targets.shape}'
                           f' Batch loss: {loss.item():.5f}')
             
@@ -54,10 +93,9 @@ class Trainer:
                     avg_all = running_loss / n_batches
                     avg_win = window_loss  / window_size
                     window_loss = 0.0
-        
                     print(f"[Batch no. {n_batches}/{len(train_loader)}] Cumtime={elapsed:.2f} min, Batches={n_batches} | "
                           f"Overall Avg Loss={avg_all:.5f} | "
-                         f"Window Avg Loss={avg_win:.5f}")
+                          f"Window Avg Loss={avg_win:.5f}")
                 
             # -- Optional batch checkpoint every B batches (don't save when no improvement) ---
             if save_batch_ckpt and (n_batches % save_batch_freq) == 0 and is_main_process():
@@ -193,7 +231,7 @@ class Trainer:
         return running_loss / n_batches
 
     @staticmethod
-    def validate_singlestep(model, val_loader, criterion, device):
+    def validate_singlestep(model, val_loader, criterion, device, patch, num_queries = -1):
         model.eval()
         running_loss = 0.0
         window_size = 1000
@@ -205,8 +243,13 @@ class Trainer:
                 images = images.to(device, non_blocking = True)
                 targets = targets.to(device, non_blocking = True)
                 _, _, outputs = model(images)
+                if num_queries > 0:
+                    outputs = Trainer.reshape_data("outputs", outputs, patch, num_queries)
+                    targets = Trainer.reshape_data("targets", targets, patch, num_queries)
+                    #np.savetxt("outputs.pt", outputs[0,:,:,0,0].detach().cpu().numpy(), delimiter=",", fmt="%.16e")
+                    #np.savetxt("targets.pt", targets[0,:,:,0,0].detach().cpu().numpy(), delimiter=",", fmt="%.16e")
                 running_loss += criterion(outputs, targets).item()
-                n_batches   += 1
+                n_batches += 1
                 
                 if is_main_process() and n_batches % window_size == 0:
                     elapsed = (time.time() - start_time) / 60

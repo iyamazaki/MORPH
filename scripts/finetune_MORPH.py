@@ -37,10 +37,6 @@ MORPH_MODELS = {
     'L' : [8, 1024,16, 16, 4096]
     }
 
-# -- instantiate argument parsers ---
-patch_size = 8
-DATA_CONFIG = DataConfig(project_root, patch_size)
-
 # ---- set arguments ----
 parser = argparse.ArgumentParser(description="Run inference on trained ViT3D model")
 parser.add_argument('--dataset_root', type = str, help = "Location of dataset")
@@ -51,10 +47,17 @@ parser.add_argument('--ckpt_from', type=str, choices = ['FM','FT'], default = 'F
                     help="Checkpoint information from FM or previous FT", required = True)
 parser.add_argument('--checkpoint', type=str, help="Path to saved .pth state dict", required=True)
 parser.add_argument('--ft_dataset', choices=['DR1D','CFD2D','CFD3D-TURB', 'BE1D',
-                     'GSDR2D', 'TGC3D','FNS_KF_2D'], type=str, default = 'DR1D', 
+                     'GSDR2D', 'TGC3D','FNS_KF_2D', 'GFM'], type=str, default = 'DR1D', 
                     help = "Choose the finetuning set")
 
 parser.add_argument('--normalize', type=bool, default=False)
+# > For GFM
+parser.add_argument('--num_queries',   type=int, default=-1)
+parser.add_argument('--num_geometries',type=int, default=-1)
+parser.add_argument('--num_dataset',  type=int, default=-1)
+
+parser.add_argument('--val_data_size_ratio', type=float, default = 0.125, help="Validation trajectories ratio over Fine-tuning")
+parser.add_argument('--skip_convolution', type=bool, default=False, help="Skip convolution")
 
 # --- Finetune levels ---                     
 parser.add_argument('--ft_level1', action='store_true', help = "Level-1 finetuning (LoRA, PE, LN)")
@@ -84,6 +87,7 @@ parser.add_argument('--n_traj', type=int, help="Fine-tuning trajectories")
 parser.add_argument('--rollout_horizon', type = int, default = 10, 
                     help = "Visualization: single step & rollouts")
 parser.add_argument('--batch_size', type=int, help="Batch size for loaders")
+
 
 # -- model default hyperparameters ---
 parser.add_argument('--tf_reg', nargs=2, type=float, metavar=('dropout','emb_dropout'),
@@ -121,7 +125,8 @@ n_epochs = args.n_epochs
 # --- set the batch sizes ---
 # setting it to half of the standalone model (trained on 2 GPUs)
 batch_sizes = {'DR1D': 384 // 2, 'CFD2D': 64 // 2, 'CFD3D-TURB': 16 // 2,
-               'BE1D': 384 // 2, 'GSDR2D': 64 // 2, 'TGC3D': 16 // 2, 'FNS_KF_2D': 64 //2 }
+               'BE1D': 384 // 2, 'GSDR2D': 64 // 2, 'TGC3D': 16 // 2, 'FNS_KF_2D': 64 //2,
+               'GFM': 64 //2 }
 batch_size = args.batch_size if args.batch_size is not None else batch_sizes[ft_dataset]
 print(f'→ Selected Batch size for {ft_dataset} is {batch_size}')
 
@@ -131,17 +136,38 @@ print(f'→ Selected Model MORPH-{model_choice}-{model_size}')
 
 # --- set the finetuning level (lev) parameter ---
 if args.ft_level4:
+    # Level-4  : All model parameters (without LoRa)
     lev = 4
     args.ft_level1 = args.ft_level2 = args.ft_level3 = None
     args.rank_lora_attn = 0
     args.rank_lora_mlp = 0
     args.lora_p = 0
-elif args.ft_level1 and args.ft_level2 and args.ft_level3:
+elif args.ft_level3:
+    #  Level-3 : finetuning (Decoder))
     lev = 3
-elif args.ft_level1 and args.ft_level2:
+    if args.ft_level1:
+        # LoRa
+        lev = 1
+    else:
+        # NOT LoRa
+        args.rank_lora_attn = 0
+        args.rank_lora_mlp = 0
+        args.lora_p = 0
+elif args.ft_level2:
+    #  Level-2 : finetuning (Encoder))
     lev = 2
+    if args.ft_level1:
+        # With LoRa
+        lev = 1
+    else:
+        # Without LoRa
+        args.rank_lora_attn = 0
+        args.rank_lora_mlp = 0
+        args.lora_p = 0
 elif args.ft_level1:
+    # Level-1  : finetuning (LoRA, PE, LN))
     lev = 1
+    args.ft_level2 = args.ft_level3 = args.ft_level4 = None
 else:
     raise ValueError("Select a fine-tuning level: --ft_level1/2/3 or --ft_level4")
 print(f"→ Set Level-{lev} fine-tuning")
@@ -160,7 +186,7 @@ print(f"→ Current dataset root: {dataset_root}")
 datasets = ["DR2d_data_pdebench","MHD3d_data_thewell","1dcfd_pdebench","2dSW_pdebench",
             "2dcfd_ic_pdebench","3dcfd_pdebench","1ddr_pdebench","2dcfd_pdebench",
             "3dcfd_turb_pdebench","1dbe_pdebench","2dgrayscottdr_thewell","3dturbgravitycool_thewell",
-            "2dFNS_KF_pdegym"]
+            "2dFNS_KF_pdegym", "bracket_problem_argent"]
 
 # --- Pretuning sets ---
 datapath_dr = os.path.join(dataset_root,'datasets', 'normalized_revin', datasets[0])
@@ -179,12 +205,15 @@ datapath_gsdr2d = os.path.join(dataset_root,'datasets', 'normalized_revin', data
 datapath_tgc3d = os.path.join(dataset_root,'datasets', 'normalized_revin', datasets[11])
 datapath_fns_kf_2d = os.path.join(dataset_root,'datasets', 'normalized_revin', datasets[12])
 
+#--- Geometry sets ---
+datapath_gfm = os.path.join(dataset_root,'datasets', 'normalized_revin', datasets[13])
+
 datapaths = {'MHD': datapath_mhd, 'DR' : datapath_dr,'CFD1D' : datapath_cfd1d,
-'CFD2D-IC': datapath_cfd2dic, 'CFD3D': datapath_cfd3d, 'SW': datapath_sw2d,
+             'CFD2D-IC': datapath_cfd2dic, 'CFD3D': datapath_cfd3d, 'SW': datapath_sw2d,
              'DR1D': datapath_dr1d ,'CFD2D':datapath_cfd2d, 
              'CFD3D-TURB': datapath_cfd3d_turb, 'BE1D': datapath_be1d,
              'GSDR2D': datapath_gsdr2d, 'TGC3D': datapath_tgc3d, 
-             'FNS_KF_2D': datapath_fns_kf_2d}
+             'FNS_KF_2D': datapath_fns_kf_2d, 'GFM': datapath_gfm}
 # savepaths
 savepath_results = os.path.join(project_root, "experiments", "results", "test")
 os.makedirs(savepath_results, exist_ok=True)
@@ -203,17 +232,37 @@ class DatasetforDataloader(Dataset):
         return len(self.X)
     def __getitem__(self, idx):
         return self.X[idx], self.y[idx]
-    
+
+# ---- determine data configuration based on ----
+#DATA_CONFIG = DataConfig(project_root, args.patch_size)
+patch_size = 8
+max_patches = 4096
+max_fields = 3
+max_components = 3
+
+patch_gfm = patch_size
 #%% Load Test dataset  
 # --- Load data via dataloaders ----
 print("→ Loading test dataset...")
 data_module = DataloaderChaos()
 # import the inflated test data (N,T,D,H,W,C,F)
 print(f'Loading data from {datapaths[ft_dataset]}')
-train_data, val_data = data_module.load_data(ft_dataset, datapaths[ft_dataset], split = 'train')
-test_data = data_module.load_data(ft_dataset, datapaths[ft_dataset], split = 'test') 
+num_query = args.num_queries
+num_geometry = args.num_geometries
+num_dataset  = args.num_dataset
+train_data, val_data = data_module.load_data(ft_dataset, datapaths[ft_dataset], split = 'train', patch = patch_gfm,
+                                             num_data = num_dataset, num_geoms = num_geometry, num_queries = num_query)
+print(f" VAL={val_data.shape}")
+test_data =            data_module.load_data(ft_dataset, datapaths[ft_dataset], split = 'test', patch = patch_gfm,
+                                             num_data = num_dataset, num_geoms = num_geometry, num_queries = num_query) 
 print(f"\n[{ft_dataset}] Shape of Training data: {train_data.shape}, Validation data: {val_data.shape}," 
-      f"Test data: {test_data.shape}\n")
+      f"Test data: {test_data.shape} in [N, T, D, H, W, C, F]\n")
+# [N, T, D, H, W, C, F]
+with np.printoptions(formatter={'float': '{:0.2e}'.format}):
+    print(f" train loaded = {train_data[0,:,0,0,0,:,:]}")
+    print(f" valid loaded = {val_data[0,:,0,0,0,:,:]}")
+    print(f"  test loaded = {test_data[0,:,0,0,0,:,:]}\n")
+
 # +++ REVIN normalization +++
 if args.normalize:
     print(f"\n   --> RevIN normalization with loadpath_muvar = {loadpath_muvar}")
@@ -247,33 +296,36 @@ if args.normalize:
     test_data  =  test_data_nrm.transpose(0,1,4,5,6,3,2)
     print(f"   --> Normalized training   dataset with shape = {train_data_original.shape} on {train_data_original.device} -> shape = {train_data.shape} on {train_data.device}")
     print(f"   --> Normalized validation dataset with shape = {val_data_original.shape} on {val_data_original.device} -> shape = {val_data.shape} on {train_data.device}")
-    print(f"   --> Normalized test       dataset with shape = {test_data_original.shape} on {test_data_original.device} -> shape = {test_data.shape} on {train_data.device}\n")
+    print(f"   --> Normalized test       dataset with shape = {test_data_original.shape} on {test_data_original.device} -> shape = {test_data.shape} on {train_data.device}")
     if True:
         # Check round‐trip via denormalize
+        # * using "denormalize"
+        recovered = revin.denormalize(test_data_nrm, prefix=norm_prefix)
+        max_error = 0.0
+        for i in range(recovered.shape[0]):
+            maxerror_i = np.max(np.abs(recovered[i] - test_data_rs[i]))  # saving some memory
+            max_error = max(maxerror_i, max_error)
+        print(f"   --> max-denormal-error = {max_error}\n")
         # * using "RevIN.denormalize_testeval"
         data_te = torch.from_numpy(test_data_nrm)
         recovered = RevIN.denormalize_testeval(loadpath_muvar, norm_prefix, data_te, 
-                                               dataset = test_dataset)
+                                               dataset = ft_dataset)
         data_te = torch.from_numpy(test_data_rs)
         max_error = 0.0
         for i in range(recovered.shape[0]):
             maxerror_i = torch.max(torch.abs(recovered[i] - data_te[i]))  # saving some memory
             max_error = max(maxerror_i, max_error)
-        print(f"   --> max-denormal-testerror(TEST) = {max_error}")
+        print(f"   --> max-denormal-error(TEST) = {max_error}")
+    print(" ")
 
-
-# ---- determine data configuration based on ----
-patch_size  = 8
-max_patches = 4096
-max_fields = 3
-max_components = 3
 
 #%% Define model and parallelization
 # ---- Model init and load weights ----
 # --- Rebuild model with LoRA ranks > 0 ---
 model_name = (f'ft_morph-{args.model_size}-{ft_dataset}-max_ar{args.max_ar_order}_'
-f'rank-lora{args.rank_lora_attn}_ftlevel{lev}_lr{args.lr_level4}_wd{args.wd_level4}')
-
+              f'rank-lora{args.rank_lora_attn}_ftlevel{lev}_lr{args.lr_level4}_wd{args.wd_level4}')
+print(f" model: (dim={dim} depth={depth}, heads={heads},{args.heads_xa} mlp={mlp_dim} dropout={dropout},{emb_dropout})\n"
+      f"         fixed params (max_fields={max_fields} max_components={max_components} patch={patch_size},{max_patches})")
 ft_model = ViT3DRegression(
     patch_size=patch_size, dim=dim, depth=depth,
     heads=heads, heads_xa=args.heads_xa, mlp_dim=mlp_dim,
@@ -305,12 +357,17 @@ preparer = FastARDataPreparer(ar_order = args.ar_order)
 
 # select trajectories
 n_traj = args.n_traj if args.n_traj is not None else train_data.shape[0]
-print(f'→ [{ft_dataset}] Number of finetuning trajectories: {n_traj}')
 
-X_tr, y_tr = preparer.prepare(train_data[0:n_traj]) # also converts (N,T,D,H,W,C,F) -> (N,T,F,C,D,H,W)
-X_va, y_va = preparer.prepare(val_data[0: int(n_traj * 0.125)]) # val data is 12.5% of train data
-X_te, y_te = preparer.prepare(test_data) # also converts (N,T,D,H,W,C,F) -> (N,T,F,C,D,H,W)
-print(f'→ Training Inputs: {X_tr.shape} and Targets: {y_tr.shape}')
+# also converts (N,T,D,H,W,C,F) -> (N,T,F,C,D,H,W)
+X_tr, y_tr = preparer.prepare(train_data)
+if args.val_data_size_ratio > 0.0:
+    #int(n_traj * 0.125)
+    X_va, y_va = preparer.prepare(val_data[0: int(n_traj * args.val_data_size_ratio)])
+else:
+    X_va, y_va = preparer.prepare(val_data)
+X_te, y_te = preparer.prepare(test_data)
+print(f'→ [{ft_dataset}] Number of trajectories: finetuning = {n_traj}, validation = {X_va.shape[0]}')
+print(f'→ Training data {train_data.shape} into Inputs(N,T, F,C, D,H,W): {X_tr.shape} and Targets(N, F,C, D,H,W): {y_tr.shape}')
 assert X_tr.shape[0] == n_traj * (train_data.shape[1] - 1), "Shape mismatch !!"
 
 # free some memory
@@ -333,12 +390,6 @@ ft_model.train().to(device)
 start_lr = optimizer.param_groups[0]['lr']
 start_wd = optimizer.param_groups[0]['weight_decay']
 print(f'→ Starting from LR: {start_lr} & Weight Decay: {start_wd}')
-
-#%% Loss function and schedular
-# ---- define the loss function ----
-criterion = nn.MSELoss()
-scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', 
-                                                      factor=0.5, patience=5)
 
 #%% Load weights
 # ---- load the pretrained weights ----
@@ -401,7 +452,38 @@ elif args.ckpt_from == 'FT':
     
 else:
     print('No model is loaded')
-    
+ 
+# Freezing Conv3D for point-sets
+print(ft_model)
+if args.skip_convolution:
+    print("\n > Skip Conv3D ..")
+    with torch.no_grad():
+        target_layer = ft_model.patch_embedding.conv_features.conv_stack[0]
+        # Clear the pre-trained weights to 0
+        target_layer.weight.fill_(0.0)
+        if target_layer.bias is not None:
+            target_layer.bias.fill_(0.0)
+
+        # Calculate centers
+        t_center = (target_layer.kernel_size[0]-1) // 2
+        h_center = (target_layer.kernel_size[1]-1) // 2
+        w_center = (target_layer.kernel_size[2]-1) // 2
+        print(f"  target_layer with shape {target_layer.kernel_size}, centered at ({t_center},{h_center},{w_center})")
+
+        # Force identity mapping
+        for i in range(min(target_layer.in_channels, target_layer.out_channels)):
+            target_layer.weight[i, i, t_center, h_center, w_center] = 1.0
+
+    # Freeze the layer
+    target_layer.weight.requires_grad = False
+    if target_layer.bias is not None:
+        target_layer.bias.requires_grad = False
+
+    print("Weight Shape:", target_layer.weight.shape)
+    print("Weight Tensor Data:")
+    print(target_layer.weight)
+    print("")
+
 #%% Fine tuning 
 import time
 from src.utils.trainers import Trainer
@@ -411,12 +493,24 @@ model_path = os.path.join(savepath_model_folder, model_name)
 train_losses, val_losses = [], []
 best_val_loss = float('inf')
 epochs_no_improve = 0
+#%% Loss function and schedular
+scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', 
+                                                       factor=0.5, patience=5)
+#%% Initial Loss
+# ---- define the loss function ----
+criterion = nn.MSELoss()
+vl_loss = Trainer.validate_singlestep(ft_model, ft_va_loader, criterion, device,
+                                      patch_gfm, args.num_queries)
+
 ep_st = time.time()
-for epoch in range(start_epoch, n_epochs):            
+print(f"→  Initial Time = 0.0 min., LR:{optimizer.param_groups[0]['lr']:.6f}, Epoch 0/{n_epochs} |Train:-1.0, Val:{vl_loss:.5f}")
+for epoch in range(start_epoch, n_epochs):
     tr_loss = Trainer.train_singlestep(ft_model, ft_tr_loader, criterion, optimizer, device,
                                        epoch, scheduler, model_path, 
-                                       args.save_batch_ckpt, args.save_batch_freq)
-    vl_loss = Trainer.validate_singlestep(ft_model, ft_va_loader, criterion, device)
+                                       args.save_batch_ckpt, args.save_batch_freq,
+                                       patch_gfm, args.num_queries)
+    vl_loss = Trainer.validate_singlestep(ft_model, ft_va_loader, criterion, device,
+                                          patch_gfm, args.num_queries)
 
     train_losses.append(tr_loss)
     val_losses.append(vl_loss)
@@ -426,8 +520,8 @@ for epoch in range(start_epoch, n_epochs):
     # Get current LR (from first param group)
     current_lr = optimizer.param_groups[0]['lr']
     
-    print(f"Time = {(time.time()-ep_st)/60:.2f} min., LR:{current_lr:.6f}, Epoch {epoch+1}/{n_epochs} |"
-      f"Train:{tr_loss:.5f}, Val:{vl_loss:.5f}")
+    print(f"→  Time = {(time.time()-ep_st)/60:.2f} min., LR:{current_lr:.6f}, Epoch {epoch+1}/{n_epochs} |"
+          f"Train:{tr_loss:.5f}, Val:{vl_loss:.5f}")
     
     # --early stopping logic ---
     if vl_loss < best_val_loss:
@@ -462,6 +556,14 @@ for epoch in range(start_epoch, n_epochs):
                f'max_ar_{args.max_ar_order}_rank-lora{args.rank_lora_attn}_ftlevel{lev}'
                f'_lr{args.lr_level4}_wd{args.wd_level4}.png')))
 
+
+if args.skip_convolution:
+    print("\n > After fine-tuning, Conv3D:")
+    print("Weight Shape:", target_layer.weight.shape)
+    print("Weight Tensor Data:")
+    print(target_layer.weight)
+    print("")
+
 # free some memory
 del X_tr, y_tr, X_va, y_va
 
@@ -493,12 +595,16 @@ out_all_rs = out_all.reshape(td_out.shape)
 tar_all_rs = tar_all.reshape(td_out.shape)
 print(f'→ [N,T-1,F,C,D,H,W] Reshaped Outputs: {out_all_rs.shape} and Targets: {tar_all_rs.shape}')
 
-# denormalize the outputs and targets
-print(f"\n   -> RevIN Denormalize with prefix = {norm_prefix}");
-outputs_denorm = RevIN.denormalize_testeval(loadpath_muvar, norm_prefix, out_all_rs,
-                                            dataset = ft_dataset)
-targets_denorm = RevIN.denormalize_testeval(loadpath_muvar, norm_prefix, tar_all_rs, 
-                                            dataset = ft_dataset)
+if ft_dataset != "GFM" or  args.normalize:
+    # denormalize the outputs and targets
+    print(f"\n   -> RevIN Denormalize with prefix = {norm_prefix}");
+    outputs_denorm = RevIN.denormalize_testeval(loadpath_muvar, norm_prefix, out_all_rs,
+                                                dataset = ft_dataset)
+    targets_denorm = RevIN.denormalize_testeval(loadpath_muvar, norm_prefix, tar_all_rs, 
+                                                dataset = ft_dataset)
+else:
+    outputs_denorm = out_all_rs
+    targets_denorm = tar_all_rs
 print(f'→ [N,T-1,F,C,D,H,W] Denormalized outputs {outputs_denorm.shape} and targets shape {targets_denorm.shape}')
 
 assert out_all_rs.shape == outputs_denorm.shape, 'Norm and Denorm shapes (Outputs) dont match'
