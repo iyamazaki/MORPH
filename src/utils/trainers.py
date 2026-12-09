@@ -9,18 +9,32 @@ import numpy as np
 class Trainer:
 
     @staticmethod
-    def reshape_data(name, outputs, patch, num_queries):
+    def reshape_data(name, outputs, patch, query_info):
         print(f" > reshape_data({name}) with original shape {outputs.shape}")
-        num_queries_p=patch*num_queries
-        # only query points => [:num_queries_p]
-        # no flags => [0:4]
-        if outputs.shape[2] > 1:
-            # only (x,y,z, sdf), removing mu = (Fx,Fy,Fz, mass)
-            outputs = outputs[:,0:4,0,:num_queries_p,:,:]
-            #outputs = outputs[:,:,0,:num_queries_p,:,:]
+        # keep only query points 
+        #print(f" > {outputs.shape},\n {outputs[0,:,:,0,:,:]},\n {outputs[0,-1,0,:,:,:]}\n {query_info}")
+        if isinstance(query_info, torch.Tensor):
+            mask = query_info
+            dim3_mask = mask.any(dim=(0, 1, 3, 4))
+            outputs = outputs[:,:,:, dim3_mask, :,:]
+            num_queries = outputs.shape[3]
         else:
-            outputs = outputs[:,0:4,:,:num_queries_p,:,:]
-            #outputs = outputs[:,:,:,:num_queries_p,:,:]
+            num_queries = query_info
+            if num_queries > 0:
+                # => [:num_queries_p]
+                num_queries_p=patch*num_queries
+                outputs = outputs[:,:,:,:num_queries_p,:,:]
+                mask = 0
+            else:
+                mask = outputs[:, -1, :,:,:,:] == 1
+                dim3_mask = mask.any(dim=(0, 1, 3, 4))
+                outputs = outputs[:,:,:, dim3_mask, :,:]
+                num_queries = outputs.shape[3]
+                #print(f" --> {outputs.shape}")
+            #print(f"{outputs[0,:,:,0,:,:]} => {outputs[0,-1,:,0,:,:]}")
+        # no flags => [0:4]
+        # only (x,y,z, sdf), removing mu = (Fx,Fy,Fz, mass)
+        outputs = outputs[:, 0:4, 0, :,:,:]
         if patch > 1:
             # average over patch
             batched_shape = list(outputs.shape)
@@ -33,7 +47,7 @@ class Trainer:
         #with np.printoptions(formatter={'float': '{:0.2e}'.format}):
         #    print(f"\n     >\n{outputs[0,:, 0:10, 0,0]}\n")
         print(f"   ---> keeping only {num_queries} query points => {outputs.shape}")
-        return outputs
+        return outputs, mask
 
     @staticmethod
     def train_singlestep(model, train_loader, criterion, optimizer, device, 
@@ -62,12 +76,18 @@ class Trainer:
             _, _, outputs = model(images)
             if num_queries > 0:
                 # For GFM, only use query points (and filter out geometry points)
-                outputs = Trainer.reshape_data("outputs", outputs, patch, num_queries)
-                targets = Trainer.reshape_data("targets", targets, patch, num_queries)
+                if True:
+                    targets, _ = Trainer.reshape_data("targets", targets, patch, num_queries)
+                    outputs, _ = Trainer.reshape_data("outputs", outputs, patch, num_queries)
+                else:
+                    targets, mask = Trainer.reshape_data("targets", targets, patch, 0)
+                    outputs, _    = Trainer.reshape_data("outputs", outputs, patch, mask)
                 #num_queries_p=patch*num_queries
                 #if outputs.shape[2] > 1:
                 #    outputs = outputs[:,:,0,:num_queries_p,:,:]
                 #    targets = targets[:,:,0,:num_queries_p,:,:]
+            elif num_queries < 0:
+                targets, _ = Trainer.reshape_data("targets", targets, patch, -num_queries)
             loss = criterion(outputs, targets)
             loss.backward()
             optimizer.step()
@@ -243,11 +263,17 @@ class Trainer:
                 images = images.to(device, non_blocking = True)
                 targets = targets.to(device, non_blocking = True)
                 _, _, outputs = model(images)
-                if num_queries > 0:
-                    outputs = Trainer.reshape_data("outputs", outputs, patch, num_queries)
-                    targets = Trainer.reshape_data("targets", targets, patch, num_queries)
+                if num_queries >= 0:
+                    if False:
+                        targets, _ = Trainer.reshape_data("targets", targets, patch, num_queries)
+                        outputs, _ = Trainer.reshape_data("outputs", outputs, patch, num_queries)
+                    else:
+                        targets, mask = Trainer.reshape_data("targets", targets, patch, 0)
+                        outputs, _    = Trainer.reshape_data("outputs", outputs, patch, mask)
                     #np.savetxt("outputs.pt", outputs[0,:,:,0,0].detach().cpu().numpy(), delimiter=",", fmt="%.16e")
                     #np.savetxt("targets.pt", targets[0,:,:,0,0].detach().cpu().numpy(), delimiter=",", fmt="%.16e")
+                elif num_queries < 0:
+                    targets, _ = Trainer.reshape_data("targets", targets, patch, -num_queries)
                 running_loss += criterion(outputs, targets).item()
                 n_batches += 1
                 

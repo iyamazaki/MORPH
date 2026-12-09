@@ -43,7 +43,7 @@ parser.add_argument('--dataset_root', type = str, help = "Location of dataset")
 parser.add_argument('--model_choice', type=str, default = 'FM', help = "Model to finetune")
 parser.add_argument('--model_size', type=str, choices = list(MORPH_MODELS.keys()),
                     default='Ti', help='choose from Ti, S, M, L')
-parser.add_argument('--ckpt_from', type=str, choices = ['FM','FT'], default = 'FM',
+parser.add_argument('--ckpt_from', type=str, choices = ['FM','FT','NO'], default = 'FM',
                     help="Checkpoint information from FM or previous FT", required = True)
 parser.add_argument('--checkpoint', type=str, help="Path to saved .pth state dict", required=True)
 parser.add_argument('--ft_dataset', choices=['DR1D','CFD2D','CFD3D-TURB', 'BE1D',
@@ -58,6 +58,7 @@ parser.add_argument('--num_dataset',  type=int, default=-1)
 
 parser.add_argument('--val_data_size_ratio', type=float, default = 0.125, help="Validation trajectories ratio over Fine-tuning")
 parser.add_argument('--skip_convolution', type=bool, default=False, help="Skip convolution")
+parser.add_argument('--learn_to_average', type=bool, default=False, help="Learn to average over patch")
 
 # --- Finetune levels ---                     
 parser.add_argument('--ft_level1', action='store_true', help = "Level-1 finetuning (LoRA, PE, LN)")
@@ -68,6 +69,10 @@ parser.add_argument('--lr_level4', type = float, default = 1e-4,
                     help = "Learning rate for level-4 finetuning")
 parser.add_argument('--wd_level4', type = float, default = 0.0, 
                     help = "Weight decay for level-4 finetuning")
+parser.add_argument('--lr_factor', type = float, default = 0.5, 
+                    help = "Learning rate reduced by this factor")
+parser.add_argument('--lr_patience', type = int, default = 5, 
+                    help = "Learning rate reduced if no improvement")
 
 # --- parallelization ---
 parser.add_argument('--parallel', type=str, choices=['dp','no'], default='dp', 
@@ -241,7 +246,145 @@ max_fields = 3
 max_components = 3
 
 patch_gfm = patch_size
+
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#%% Define model and parallelization
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+# ---- Model init and load weights ----
+# --- Rebuild model with LoRA ranks > 0 ---
+model_name = (f'ft_morph-{args.model_size}-{ft_dataset}-max_ar{args.max_ar_order}_'
+              f'rank-lora{args.rank_lora_attn}_ftlevel{lev}_lr{args.lr_level4}_wd{args.wd_level4}')
+print(f" model: (dim={dim} depth={depth}, heads={heads},{args.heads_xa} mlp={mlp_dim} dropout={dropout},{emb_dropout})\n"
+      f"         fixed params (max_fields={max_fields} max_components={max_components} patch={patch_size},{max_patches})")
+ft_model = ViT3DRegression(
+    patch_size=patch_size, dim=dim, depth=depth,
+    heads=heads, heads_xa=args.heads_xa, mlp_dim=mlp_dim,
+    max_components=max_components, conv_filter=filters,
+    max_ar=args.max_ar_order,
+    max_patches=max_patches, max_fields=max_fields,
+    dropout=dropout, emb_dropout=emb_dropout,
+    lora_r_attn=args.rank_lora_attn,            # <— rank of A and B in the attention module
+    lora_r_mlp=args.rank_lora_mlp,              # <— rank of A and B in the MLP module
+    lora_alpha=None,                            # defaults to 2*rank inside LoRA
+    lora_p=args.lora_p                          # dropout on LoRA path
+).to(device)
+# print('Model architecture:', ft_model)
+num_params_model = sum(p.numel() for p in ft_model.parameters()) / 1e6
+print(f"→ NUMBER OF PARAMETERS OF THE MODEL (in M): {num_params_model:.3g}")
+
+#%% Parallelization
+n_gpus = torch.cuda.device_count()
+print(f'→ Finetuning on {n_gpus} GPUs')
+
+if args.parallel == 'dp' and n_gpus > 1:
+    ft_model =  nn.DataParallel(ft_model)
+    batch_size = n_gpus * batch_size
+print(f'→ Selected (Overall) Batch size for {ft_dataset} is {batch_size}')
+ft_model.train().to(device)
+
+
+#%% Load weights
+# ---- load the pretrained weights ----
+start_epoch = 0
+if args.ckpt_from == 'FM':
+    print(f"→ Loading checkpoints from {args.ckpt_from}")
+    # --- Load pretrained checkpoint from foundational model ---
+    checkpoint_path = os.path.join(savepath_model, f'{model_choice}', checkpoint)
+    ckpt = torch.load(checkpoint_path, map_location=device, weights_only=True)
+    state_dict = ckpt["model_state_dict"]
+    
+    # pick the real model if wrapped
+    target = ft_model.module if isinstance(ft_model, nn.DataParallel) else ft_model 
+
+    if state_dict and next(iter(state_dict)).startswith("module.") and args.parallel == 'no':
+        print("→ Stripping 'module.' from checkpoints")
+        state_dict = {k.replace("module.", "", 1): v for k, v in state_dict.items()}
+    print(f" > state_dict: {checkpoint_path}")
+    for k, v in state_dict.items():
+        print(f"  + {k:<60}\t of shape = {v.shape}")
+        
+    if lev == 1:
+        # strict=False because ft_model has extra LoRA params (A/B) not in ckpt
+        print(" > check-pointed weight will not have A/B for LORA -> load(strict=False)")
+        missing, unexpected = target.load_state_dict(state_dict, strict=False)
+    else:
+        print(" > check-pointing 2~4 does not need A/B for LORA -> load(strict=True)")
+        missing, unexpected = target.load_state_dict(state_dict, strict=True)
+    
+    # sanity print
+    print("Missing keys:", missing)
+    print("Unexpected keys:", unexpected,"\n")
+    print(f"→ Resumed from {checkpoint_path}, starting at epoch {start_epoch}")
+    
+elif args.ckpt_from == 'FT':
+    print(f"→ Loading checkpoints from {args.ckpt_from}")
+    # ---- resume checkpoint from previous finetuned epochs ----
+    resume_path = os.path.join(savepath_model, f'{ft_dataset}', checkpoint)
+    ckpt = torch.load(resume_path, map_location=device, weights_only=True)
+    state_dict = ckpt["model_state_dict"]
+    
+    # pick the real model if wrapped
+    target = ft_model.module if isinstance(ft_model, nn.DataParallel) else ft_model 
+    
+    if any(k.startswith("module.") for k in state_dict.keys()):
+        print("→ Stripping 'module.' from checkpoints")
+        state_dict = {k.replace("module.", "", 1): v for k, v in state_dict.items()}
+        
+    target.load_state_dict(state_dict, strict=True)
+    
+    # sanity print
+    print("Missing keys (expected: LoRA A/B etc.):",
+          [k for k in missing if k.endswith((".A", ".B")) or ".lora" in k])
+    print("Unexpected keys:", unexpected,"\n")
+    
+    # set optimizer from previous checkpoint
+    # TODO: move it after optimizer is created and before fine-tuning starts
+    optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+    start_epoch = ckpt["epoch"]
+    print(f"→ Resumed from {resume_path}, starting at epoch {start_epoch}")
+    
+else:
+    print('No model is loaded')
+ 
+# Freezing Conv3D for point-sets
+if args.skip_convolution:
+    print("\n > Skip Conv3D ..")
+    with torch.no_grad():
+        target_layer = ft_model.patch_embedding.conv_features.conv_stack[0]
+        # Clear the pre-trained weights to 0
+        target_layer.weight.fill_(0.0)
+        if target_layer.bias is not None:
+            target_layer.bias.fill_(0.0)
+
+        # Calculate centers
+        t_center = (target_layer.kernel_size[0]-1) // 2
+        h_center = (target_layer.kernel_size[1]-1) // 2
+        w_center = (target_layer.kernel_size[2]-1) // 2
+        print(f"  target_layer with shape {target_layer.kernel_size}, centered at ({t_center},{h_center},{w_center})")
+
+        # Force identity mapping
+        for i in range(min(target_layer.in_channels, target_layer.out_channels)):
+            target_layer.weight[i, i, t_center, h_center, w_center] = 1.0
+
+    # Freeze the layer
+    target_layer.weight.requires_grad = False
+    if target_layer.bias is not None:
+        target_layer.bias.requires_grad = False
+
+    print("Weight Shape:", target_layer.weight.shape)
+    print("Weight Tensor Data:")
+    print(target_layer.weight)
+    print("")
+# Adding a Linear layer to average over patch
+if args.learn_to_average:
+    ft_model.add_gfm_average()
+print(ft_model)
+
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #%% Load Test dataset  
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
 # --- Load data via dataloaders ----
 print("→ Loading test dataset...")
 data_module = DataloaderChaos()
@@ -318,39 +461,6 @@ if args.normalize:
         print(f"   --> max-denormal-error(TEST) = {max_error}")
     print(" ")
 
-
-#%% Define model and parallelization
-# ---- Model init and load weights ----
-# --- Rebuild model with LoRA ranks > 0 ---
-model_name = (f'ft_morph-{args.model_size}-{ft_dataset}-max_ar{args.max_ar_order}_'
-              f'rank-lora{args.rank_lora_attn}_ftlevel{lev}_lr{args.lr_level4}_wd{args.wd_level4}')
-print(f" model: (dim={dim} depth={depth}, heads={heads},{args.heads_xa} mlp={mlp_dim} dropout={dropout},{emb_dropout})\n"
-      f"         fixed params (max_fields={max_fields} max_components={max_components} patch={patch_size},{max_patches})")
-ft_model = ViT3DRegression(
-    patch_size=patch_size, dim=dim, depth=depth,
-    heads=heads, heads_xa=args.heads_xa, mlp_dim=mlp_dim,
-    max_components=max_components, conv_filter=filters,
-    max_ar=args.max_ar_order,
-    max_patches=max_patches, max_fields=max_fields,
-    dropout=dropout, emb_dropout=emb_dropout,
-    lora_r_attn=args.rank_lora_attn,            # <— rank of A and B in the attention module
-    lora_r_mlp=args.rank_lora_mlp,              # <— rank of A and B in the MLP module
-    lora_alpha=None,                            # defaults to 2*rank inside LoRA
-    lora_p=args.lora_p                          # dropout on LoRA path
-).to(device)
-# print('Model architecture:', ft_model)
-num_params_model = sum(p.numel() for p in ft_model.parameters()) / 1e6
-print(f"→ NUMBER OF PARAMETERS OF THE MODEL (in M): {num_params_model:.3g}")
-
-#%% Parallelization
-n_gpus = torch.cuda.device_count()
-print(f'→ Finetuning on {n_gpus} GPUs')
-
-if args.parallel == 'dp' and n_gpus > 1:
-    ft_model =  nn.DataParallel(ft_model)
-    batch_size = n_gpus * batch_size
-print(f'→ Selected (Overall) Batch size for {ft_dataset} is {batch_size}')
-
 #%% Prepare dataloader
 print(f'→ [{ft_dataset}] Dataset preparation...')
 preparer = FastARDataPreparer(ar_order = args.ar_order)
@@ -381,110 +491,23 @@ ft_tr_loader = DataLoader(ft_tr, batch_size=batch_size, shuffle=True)   # traini
 ft_va_loader = DataLoader(ft_va, batch_size=batch_size, shuffle=False)  # validating
 ft_te_loader = DataLoader(ft_te, batch_size=batch_size, shuffle=False)  # testing
 print(f'→ Length dataloader: Training {len(ft_tr_loader)}, Validating {len(ft_va_loader)}, Testing {len(ft_te_loader)}')
-    
+
+
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #%% Fine-tuning setup
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
 from src.utils.select_fine_tuning_parameters import SelectFineTuningParameters
 selector = SelectFineTuningParameters(ft_model, args)
 optimizer = selector.configure_levels()
-ft_model.train().to(device)
 start_lr = optimizer.param_groups[0]['lr']
 start_wd = optimizer.param_groups[0]['weight_decay']
-print(f'→ Starting from LR: {start_lr} & Weight Decay: {start_wd}')
+print(f'→ Starting from LR: {start_lr} & Weight Decay: {start_wd} (Factor = {args.lr_factor} and Patience = {args.lr_patience})')
 
-#%% Load weights
-# ---- load the pretrained weights ----
-start_epoch = 0
-if args.ckpt_from == 'FM':
-    print(f"→ Loading checkpoints from {args.ckpt_from}")
-    # --- Load pretrained checkpoint from foundational model ---
-    checkpoint_path = os.path.join(savepath_model, f'{model_choice}', checkpoint)
-    ckpt = torch.load(checkpoint_path, map_location=device, weights_only=True)
-    state_dict = ckpt["model_state_dict"]
-    
-    # pick the real model if wrapped
-    target = ft_model.module if isinstance(ft_model, nn.DataParallel) else ft_model 
-
-    if state_dict and next(iter(state_dict)).startswith("module.") and args.parallel == 'no':
-        print("→ Stripping 'module.' from checkpoints")
-        state_dict = {k.replace("module.", "", 1): v for k, v in state_dict.items()}
-    print(f" > state_dict: {checkpoint_path}")
-    for k, v in state_dict.items():
-        print(f"  + {k:<60}\t of shape = {v.shape}")
-        
-    if lev == 1:
-        # strict=False because ft_model has extra LoRA params (A/B) not in ckpt
-        print(" > check-pointed weight will not have A/B for LORA -> load(strict=False)")
-        missing, unexpected = target.load_state_dict(state_dict, strict=False)
-    else:
-        print(" > check-pointing 2~4 does not need A/B for LORA -> load(strict=True)")
-        missing, unexpected = target.load_state_dict(state_dict, strict=True)
-    
-    # sanity print
-    print("Missing keys:", missing)
-    print("Unexpected keys:", unexpected,"\n")
-    print(f"→ Resumed from {checkpoint_path}, starting at epoch {start_epoch}")
-    
-elif args.ckpt_from == 'FT':
-    print(f"→ Loading checkpoints from {args.ckpt_from}")
-    # ---- resume checkpoint from previous finetuned epochs ----
-    resume_path = os.path.join(savepath_model, f'{ft_dataset}', checkpoint)
-    ckpt = torch.load(resume_path, map_location=device, weights_only=True)
-    state_dict = ckpt["model_state_dict"]
-    
-    # pick the real model if wrapped
-    target = ft_model.module if isinstance(ft_model, nn.DataParallel) else ft_model 
-    
-    if any(k.startswith("module.") for k in state_dict.keys()):
-        print("→ Stripping 'module.' from checkpoints")
-        state_dict = {k.replace("module.", "", 1): v for k, v in state_dict.items()}
-        
-    target.load_state_dict(state_dict, strict=True)
-    
-    # sanity print
-    print("Missing keys (expected: LoRA A/B etc.):",
-          [k for k in missing if k.endswith((".A", ".B")) or ".lora" in k])
-    print("Unexpected keys:", unexpected,"\n")
-    
-    # set optimizer from previous checkpoint
-    optimizer.load_state_dict(ckpt["optimizer_state_dict"])
-    start_epoch = ckpt["epoch"]
-    print(f"→ Resumed from {resume_path}, starting at epoch {start_epoch}")
-    
-else:
-    print('No model is loaded')
- 
-# Freezing Conv3D for point-sets
-print(ft_model)
-if args.skip_convolution:
-    print("\n > Skip Conv3D ..")
-    with torch.no_grad():
-        target_layer = ft_model.patch_embedding.conv_features.conv_stack[0]
-        # Clear the pre-trained weights to 0
-        target_layer.weight.fill_(0.0)
-        if target_layer.bias is not None:
-            target_layer.bias.fill_(0.0)
-
-        # Calculate centers
-        t_center = (target_layer.kernel_size[0]-1) // 2
-        h_center = (target_layer.kernel_size[1]-1) // 2
-        w_center = (target_layer.kernel_size[2]-1) // 2
-        print(f"  target_layer with shape {target_layer.kernel_size}, centered at ({t_center},{h_center},{w_center})")
-
-        # Force identity mapping
-        for i in range(min(target_layer.in_channels, target_layer.out_channels)):
-            target_layer.weight[i, i, t_center, h_center, w_center] = 1.0
-
-    # Freeze the layer
-    target_layer.weight.requires_grad = False
-    if target_layer.bias is not None:
-        target_layer.bias.requires_grad = False
-
-    print("Weight Shape:", target_layer.weight.shape)
-    print("Weight Tensor Data:")
-    print(target_layer.weight)
-    print("")
-
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #%% Fine tuning 
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
 import time
 from src.utils.trainers import Trainer
 savepath_model_folder = os.path.join(savepath_model, f'{ft_dataset}')
@@ -495,12 +518,15 @@ best_val_loss = float('inf')
 epochs_no_improve = 0
 #%% Loss function and schedular
 scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', 
-                                                       factor=0.5, patience=5)
+                                                       factor=args.lr_factor, patience=args.lr_patience)
 #%% Initial Loss
 # ---- define the loss function ----
 criterion = nn.MSELoss()
+if args.learn_to_average:
+    # to flag to only average targets, and not to manually average prediction (because it has been linearlized)
+    num_query = -args.num_queries
 vl_loss = Trainer.validate_singlestep(ft_model, ft_va_loader, criterion, device,
-                                      patch_gfm, args.num_queries)
+                                      patch_gfm, num_query)
 
 ep_st = time.time()
 print(f"→  Initial Time = 0.0 min., LR:{optimizer.param_groups[0]['lr']:.6f}, Epoch 0/{n_epochs} |Train:-1.0, Val:{vl_loss:.5f}")
@@ -508,9 +534,9 @@ for epoch in range(start_epoch, n_epochs):
     tr_loss = Trainer.train_singlestep(ft_model, ft_tr_loader, criterion, optimizer, device,
                                        epoch, scheduler, model_path, 
                                        args.save_batch_ckpt, args.save_batch_freq,
-                                       patch_gfm, args.num_queries)
+                                       patch_gfm, num_query)
     vl_loss = Trainer.validate_singlestep(ft_model, ft_va_loader, criterion, device,
-                                          patch_gfm, args.num_queries)
+                                          patch_gfm, num_query)
 
     train_losses.append(tr_loss)
     val_losses.append(vl_loss)
@@ -557,12 +583,20 @@ for epoch in range(start_epoch, n_epochs):
                f'_lr{args.lr_level4}_wd{args.wd_level4}.png')))
 
 
-if args.skip_convolution:
-    print("\n > After fine-tuning, Conv3D:")
-    print("Weight Shape:", target_layer.weight.shape)
-    print("Weight Tensor Data:")
-    print(target_layer.weight)
-    print("")
+if True: #args.skip_convolution:
+    with torch.no_grad():
+        target_layer = ft_model.patch_embedding.conv_features.conv_stack[0]
+        print("\n > After fine-tuning,\n  --> Conv3D:")
+        print("Weight Shape:", target_layer.weight.shape)
+        print("Weight Tensor Data:")
+        print(target_layer.weight)
+        if args.learn_to_average:
+            print("  --> Linear-average:")
+            target_layer = ft_model.gfm_average
+            print("Weight Shape:", target_layer.weight.shape)
+            print("Weight Tensor Data:")
+            print(target_layer.weight)
+            print("")
 
 # free some memory
 del X_tr, y_tr, X_va, y_va
@@ -578,6 +612,8 @@ with torch.no_grad():
         inp = inp.to(device)
         _, _, out = ft_model(inp)
         out_all.append(out.detach().cpu())
+        if args.learn_to_average:
+            tar = Trainer.reshape_data("Final target", tar, patch_size, args.num_queries)
         tar_all.append(tar)
 out_all = torch.concat(out_all, dim = 0)
 tar_all = torch.concat(tar_all, dim = 0) 
@@ -591,8 +627,14 @@ rmse = mse**0.5
 # reshape outputs and targets to shape of the test set
 td_out = torch.from_numpy(test_data[:,1:]) # after initial frame
 td_out = td_out.permute(0, 1, 6, 5, 2, 3, 4) # (N,T,D,H,W,C,F) -> (N,T,F,C,D,H,W)
-out_all_rs = out_all.reshape(td_out.shape)
-tar_all_rs = tar_all.reshape(td_out.shape)
+td_shape = list(td_out.shape)
+print(f"{td_shape}, {out_all.shape}, {tar_all.shape}, {args.num_queries}")
+if args.learn_to_average:
+    td_shape[2] = 4 # no flags
+    td_shape[3] = 1 # no mu
+    td_shape[4] = args.num_queries
+out_all_rs = out_all.reshape(td_shape)
+tar_all_rs = tar_all.reshape(td_shape)
 print(f'→ [N,T-1,F,C,D,H,W] Reshaped Outputs: {out_all_rs.shape} and Targets: {tar_all_rs.shape}')
 
 if ft_dataset != "GFM" or  args.normalize:
@@ -631,7 +673,10 @@ with open(metrics_name, "w") as f:
     f.write(metrics_str)
 print(f"→ Metrics written to {metrics_name}")
 
+
 #%% Single-step predictions
+if ft_dataset == "GFM":
+   sys.exit(0)
 #test_sample = np.random.randint(0, test_data.shape[0], 1).item() 
 sim = test_data[args.test_sample] #(T,F,C,D,H,W)
 sim_rs = np.transpose(sim, (0,5,4,1,2,3)).astype(np.float32) #(T,F,C,D,H,W)

@@ -146,15 +146,13 @@ class DataloaderChaos():
             dataset = GFMDataLoader(loadpath) 
             idx = 0 # bracket_forTrain.h5
             #idx = 1 # bracket_forTrain_small
-            use_mu = True
             if split == 'test':
-                test_data = dataset.split_test(selected_idx = idx, patch = patch, num_data = num_data, num_geoms = num_geoms, num_queries = num_queries,
-                                               use_mu = use_mu)
+                test_data = dataset.split_test(selected_idx = idx, patch = patch, num_data = num_data, num_geoms = num_geoms, num_queries = num_queries)
                 return test_data
             else:
                 val_ratio = 1.0
                 train_data, val_data = dataset.split_train(selected_idx = idx, patch = patch, num_data = num_data, num_geoms = num_geoms, num_queries = num_queries,
-                                                           use_mu = use_mu, val_ratio = val_ratio)
+                                                           val_ratio = val_ratio)
                 return train_data, val_data
             
             

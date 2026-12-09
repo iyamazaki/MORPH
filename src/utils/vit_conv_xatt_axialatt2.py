@@ -6,6 +6,9 @@ from src.utils.positional_encoding_spatiotemporal_bilinear import PositionalEnco
 from src.utils.transformer_encoder_axialattention_3dspacetime_lora import EncoderBlock
 from src.utils.simple_decoder import SimpleDecoder
 
+import numpy as np
+
+
 class ViT3DRegression(nn.Module):
     def __init__(self,
                  patch_size,
@@ -73,7 +76,10 @@ class ViT3DRegression(nn.Module):
         
         # Decoder back to fields*components*patch_vol
         self.decoder = SimpleDecoder(dim, max_decoder_out_ch)
-    
+
+        # Final Linear layer to average over patch
+        self.learn_to_average = False
+
     def get_patch_info(self, volume):
         D, H, W = volume
         (pD, pH, pW) = self.patch_size
@@ -93,7 +99,68 @@ class ViT3DRegression(nn.Module):
         W_patches = W // pW
         n_patches = (D_patches, H_patches, W_patches)
         return patch_sizes, n_patches
-        
+ 
+    def add_gfm_average(self):
+        print(f" + Add a Linear layer to reshape GFM predictions ({self.patch_size} on {next(self.decoder.parameters()).device})")
+        self.learn_to_average = True
+        self.gfm_average = nn.Linear(self.patch_size[0],1).to(next(self.decoder.parameters()).device)
+        nn.init.constant_(self.gfm_average.weight, 1.0/self.patch_size[0])
+        nn.init.constant_(self.gfm_average.bias, 0.0)
+
+    def reshape_data(self, outputs, vol):
+        num_queries_p = (vol[0,0,4,0,:,0] == 1).sum().item()
+        num_queries = num_queries_p / self.patch_size[0]
+        # only query points => [:num_queries_p]
+        # no flags => [0:4]
+        original_shape = outputs.shape
+        if outputs.shape[2] > 1:
+            # also, removing mu = (Fx,Fy,Fz, mass)
+            # and only keeping (x,y,z, sdf)
+            outputs = outputs[:,0:4,0,:num_queries_p,:,:]
+        else:
+            outputs = outputs[:,0:4,0,:num_queries_p,:,:]
+        if self.patch_size[0] > 1:
+            batched_shape = list(outputs.shape)
+            if self.learn_to_average:
+                print(f" + average over patch using learned Linear weights with original shape {outputs.shape} and {num_queries_p} query points")
+                #with np.printoptions(formatter={'float': '{:0.2e}'.format}):
+                #    for i in range(25):
+                #        for j in range(outputs.shape[1]):
+                #            print(f"{outputs[0,j,i,0,0].item()} ",end="")
+                #        print("")
+                # permute D of [N, C, D, W, H] to end  (e.g., [32, 4, 12000, 1, 1] -> [32, 4, 1, 1, 12000])
+                permuted_outputs = outputs.permute(0, 1, 3, 4, 2)
+                permuted_shape = list(permuted_outputs.shape)
+                # split D into patch-by-1 (e.g. (e.g., [32, 4, 1, 1, 12000] -> [32, 4, 1, 1, 1500, 8])
+                batched_outputs = permuted_outputs.reshape(*permuted_shape[:-1], -1, self.patch_size[0])
+                # apply Linear-layer to average over the patch (e.g., [32, 4, 1, 1, 1500, 8] -> [32, 4, 1, 1, 1500, 1])
+                average_outputs = self.gfm_average(batched_outputs)
+                # remove the last dimension (e.g. [32, 4, 1, 1, 1500, 1] -> [32, 4, 1, 1, 1500]))
+                average_outputs = average_outputs.squeeze(-1)
+                # permute back (e.g., [32, 4, 1, 1, 1500] -> [32, 4, 1500, 1, 1])
+                outputs = average_outputs.permute(0, 1, 4, 2, 3)
+                #with np.printoptions(formatter={'float': '{:0.2e}'.format}):
+                #    print(f" {self.gfm_average}")
+                #    print(f"\n  -- >{self.gfm_average.weight}\n")
+                #    print(f"\n  -- >{self.gfm_average.bias}\n")
+                #    for i in range(5):
+                #        for j in range(outputs.shape[1]):
+                #            print(f"{outputs[0,j,i,0,0].item()} ",end="")
+                #        print("")
+            else:
+                print(f" + average over patch with original shape {outputs.shape} and {num_queries_p} query points")
+                # average over patch
+                batched_shape[2] = batched_shape[2] // self.patch_size[0]
+                batched_shape.insert(3, self.patch_size[0])
+                #with np.printoptions(formatter={'float': '{:0.2e}'.format}):
+                #    print(f"\n  ** >\n{outputs[0,:, 0:10, 0,0]}\n")
+                batched_outputs = outputs.view(*batched_shape)
+                outputs = batched_outputs.mean(dim=3)
+        #with np.printoptions(formatter={'float': '{:0.2e}'.format}):
+        #    print(f"\n     >\n{outputs[0,:, 0:10, 0,0]}\n")
+        print(f"   ---> keeping only {num_queries} query points => {outputs.shape}")
+        return outputs
+
     def forward(self, vol):
         # vol: (B, t, F, C, D, H, W)
         B, t, F, C, D, H, W = vol.shape
@@ -124,6 +191,7 @@ class ViT3DRegression(nn.Module):
         # 4) decode → (B, t, n, out_ch*patch³)
         x = self.decoder(x, F, C, patch_vol)
         # print(f"[ViT] after decoder: {x.shape}")
+        #print(f"decoder:{self.decoder} {self.decoder.linear.weight}")
 
         # 5) Reshape into component + field volume
         b, t, n, cpd = x.shape
@@ -145,5 +213,9 @@ class ViT3DRegression(nn.Module):
         # final reshape to (B, fields, components, D, H, W)
         x_last = x_last.view(b, F, C, D, H, W)
         
+        if self.learn_to_average:
+            # average over the patch
+            x_last = self.reshape_data(x_last, vol)
+
         # print(f"forward: [ViT] Final shape: {enc.shape} {z.shape} {x_last.shape}")
         return enc, z, x_last
