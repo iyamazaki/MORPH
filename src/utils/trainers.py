@@ -10,7 +10,7 @@ class Trainer:
 
     @staticmethod
     def reshape_data(name, outputs, patch, query_info):
-        print(f" > reshape_data({name}) with original shape {outputs.shape}")
+        print(f" > reshape_data({name}) with original shape {outputs.shape} and patch = {patch}",end="")
         # keep only query points 
         #print(f" > {outputs.shape},\n {outputs[0,:,:,0,:,:]},\n {outputs[0,-1,0,:,:,:]}\n {query_info}")
         if isinstance(query_info, torch.Tensor):
@@ -18,8 +18,10 @@ class Trainer:
             dim3_mask = mask.any(dim=(0, 1, 3, 4))
             outputs = outputs[:,:,:, dim3_mask, :,:]
             num_queries = outputs.shape[3]
+            print(f" num_queries = {num_queries} using mask")
         else:
             num_queries = query_info
+            print(f" num_queries = {num_queries}")
             if num_queries > 0:
                 # => [:num_queries_p]
                 num_queries_p=patch*num_queries

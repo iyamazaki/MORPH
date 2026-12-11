@@ -613,7 +613,7 @@ with torch.no_grad():
         _, _, out = ft_model(inp)
         out_all.append(out.detach().cpu())
         if args.learn_to_average:
-            tar = Trainer.reshape_data("Final target", tar, patch_size, args.num_queries)
+            tar, _ = Trainer.reshape_data("Final target", tar, patch_size, args.num_queries)
         tar_all.append(tar)
 out_all = torch.concat(out_all, dim = 0)
 tar_all = torch.concat(tar_all, dim = 0) 

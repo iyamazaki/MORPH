@@ -38,9 +38,7 @@ class GFMDataLoader:
         return np.argsort(morton_codes)
 
 
-    def tsp_order(self, points, verbose):
-        n_neighbors =  5
-
+    def tsp_order(self, points, n_neighbors, verbose):
         tic = time.perf_counter()
         n_points = len(points)
         tree = cKDTree(points)
@@ -50,7 +48,7 @@ class GFMDataLoader:
         _, knn_indices = tree.query(points, k=n_neighbors, workers=-1)
         toc = time.perf_counter()
         if verbose:
-            print(f" > kNN tree {toc-tic} seconds")
+            print(f"     > kNN tree {toc-tic:.2e} seconds",end="")
 
         # Spatial fallback order (Morton curve) so unvisited jumps stay nearby in O(1)
         tic = time.perf_counter()
@@ -58,7 +56,7 @@ class GFMDataLoader:
         fb_ptr = 0
         toc = time.perf_counter()
         if verbose:
-            print(f" > Morton order {toc-tic} seconds")
+            print(f", Morton order {toc-tic:.2e} seconds",end="")
 
         # Keep track of unvisited indices for fast fallback when local kNN is exhausted
         tic = time.perf_counter()
@@ -70,7 +68,7 @@ class GFMDataLoader:
         order[0] = curr
         visited[curr] = True
 
-        unvisited_pointer = 0
+        n_not_found = 0
         for step in range(1, n_points):
             # 1. Check precomputed k-nearest neighbors first
             found = False
@@ -80,6 +78,7 @@ class GFMDataLoader:
                     found = True
                     break
             if not found:
+                n_not_found = n_not_found + 1
                 if True:
                     # 2. Instant O(1) spatial jump when all 5 neighbors are visited
                     while visited[spatial_fallback[fb_ptr]]:
@@ -99,25 +98,72 @@ class GFMDataLoader:
             visited[curr] = True
         toc = time.perf_counter()
         if verbose:
-            print(f" > TSP ordering {toc-tic} seconds")
+            print(f", TSP({n_neighbors}) ordering {toc-tic:.2e} seconds ({n_not_found} not found / {n_points} total points)")
         return order
 
+    # TSP + SDF
+    def tsp_hilbert_order(self, points, k=15, sdf_weight=1.5, start_idx=0):
+        """
+        Computes TSP ordering using 4D weighted distance: [x, y, z, sdf_weight * sdf].
+        Returns the untouched original (N, 4) rows in the new order.
+        """
+        # Build 4D feature space for distance calculation only
+        search_space = points.copy()
+        search_space[:, 3] *= sdf_weight  # Weight SDF relative to (x, y, z)
+        n = len(search_space)
+
+        # 1. kNN search now respects both 3D proximity AND similar SDF values
+        tree = cKDTree(search_space)
+        _, knn_indices = tree.query(search_space, k=min(k + 1, n), workers=-1)
+        knn_indices = knn_indices[:, 1:]
+
+        # 2. 3D Hilbert fallback (still uses spatial x, y, z)
+        hilbert_fallback, _ = self.hilbert_order(points)
+        fb_ptr = 0
+
+        visited = np.zeros(n, dtype=bool)
+        order = np.empty(n, dtype=np.int64)
+
+        curr = start_idx
+        order[0] = curr
+        visited[curr] = True
+
+        for step in range(1, n):
+            found = False
+            for neighbor in knn_indices[curr]:
+                if not visited[neighbor]:
+                    curr = neighbor
+                    found = True
+                    break
+
+            if not found:
+                while visited[hilbert_fallback[fb_ptr]]:
+                    fb_ptr += 1
+                curr = hilbert_fallback[fb_ptr]
+
+            order[step] = curr
+            visited[curr] = True
+
+        # Return original unscaled data in the new TSP order
+        return order, points[order]
+
+
     # Hilbert ordering
-    def hilbert_order_xyz_sdf(data, order_bits=16, normalize=True):
+    def hilbert_order(self, points, order_bits=16, normalize=False):
         """
         Reorders an (N, 4) array of [x, y, z, sdf] along a 3D Hilbert space-filling curve.
 
         Parameters:
-        - data: (N, 4) array with columns [x, y, z, sdf]
+        - points: (N, 4) array with columns [x, y, z, sdf]
         - order_bits: Hilbert grid resolution per axis (default 16 -> 65,536^3)
         - normalize: if True, scales (x, y, z) to [-1, 1] and sdf by the same spatial scale
 
         Returns:
-        - ordered_data: (N, 4) reordered array [x, y, z, sdf]
         - order_idx: (N,) permutation indices (use inv_idx = np.argsort(order_idx) to un-sort)
+        - ordered_points: (N, 4) reordered array [x, y, z, sdf]
         """
-        data = np.asarray(data)
-        coords = data[:, :3].astype(np.float64)
+        points = np.asarray(points)
+        coords = points[:, :3].astype(np.float64)
         n = len(coords)
 
         # 1. Map (x, y, z) to integer grid [0, 2^order_bits - 1]
@@ -160,19 +206,19 @@ class GFMDataLoader:
 
         # 3. Reorder the (N, 4) array
         order_idx = np.argsort(hilbert_idx)
-        ordered_data = data[order_idx].astype(np.float32, copy=True)
+        ordered_points = points[order_idx].astype(np.float32, copy=True)
 
         # 4. Optional isotropic normalization (keeps x, y, z, and sdf in identical units)
         if normalize:
-            c_min = ordered_data[:, :3].min(axis=0, keepdims=True)
-            c_max = ordered_data[:, :3].max(axis=0, keepdims=True)
+            c_min = ordered_points[:, :3].min(axis=0, keepdims=True)
+            c_max = ordered_points[:, :3].max(axis=0, keepdims=True)
             max_span = float(np.max(c_max - c_min))
             if max_span > 0:
                 center = 0.5 * (c_min + c_max)
-                ordered_data[:, :3] = 2.0 * (ordered_data[:, :3] - center) / max_span
-                ordered_data[:, 3] = 2.0 * ordered_data[:, 3] / max_span
+                ordered_points[:, :3] = 2.0 * (ordered_points[:, :3] - center) / max_span
+                ordered_points[:, 3] = 2.0 * ordered_points[:, 3] / max_span
 
-        return ordered_data, order_idx
+        return order_idx, ordered_points
 
 
     def load_split(self, selected_idx, split, patch, num_data, num_geoms, num_queries):
@@ -274,11 +320,21 @@ class GFMDataLoader:
                             output_set[:num_queries_k, :4] = obj['field'][query_ids,:] # (x,y,z)-displacement + stress
                             output_set[:num_queries_k,  4] = 1
                             # compute ordering
-                            if True:
-                                order = self.hilbert_order_xyz_sdf(points=input_set, normalize=True)
-                            else:
+                            order_option = 1
+                            n_neighbors = 5
+                            if order_option == 0:
+                                # none
+                                num_inputs = input_set.shape[0]
+                                order = np.arange(num_inputs, dtype=np.int64)
+                            elif order_option == 1:
+                                # Travel-sales-person
                                 points = input_set[:,:3];
-                                order = self.tsp_order(points=points, verbose=(k==0))
+                                order = self.tsp_order(points=points, n_neighbors=n_neighbors, verbose=True)
+                            else:
+                                # Hilbert
+                                points = input_set[:,:4];
+                                #order, _ = self.hilbert_order(points=points, normalize=False)
+                                order, _ = self.tsp_hilbert_order(points=points, k=n_neighbors)
                             # apply ordering
                             #print(f"TSP order: {points.shape} {input_set} -> {order.shape} {order} -> {input_set[order,:]}")
                             global_mu   = global_mu[order,:]
